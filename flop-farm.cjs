@@ -595,7 +595,7 @@ async function cmdSpend(args) {
   const minOffers = Number(args['min-offers'] ?? 2);
   const minSlots = Number(args['min-slots'] ?? 5);
   const maxInProgress = Number(args['max-in-progress'] ?? 20);
-  const maxFeeMult = Number(args['max-fee-mult'] ?? 15.0);
+  const maxFeeMult = Number(args['max-fee-mult'] ?? 30.0);
   const gasBuffer = Number(args['gas-buffer'] ?? 0.65);
   const maxTry = Number(args['max-candidates'] ?? 4);
   const ignoreCooldown = Boolean(args['ignore-cooldown']);
