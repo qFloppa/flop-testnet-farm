@@ -1,0 +1,19 @@
+# Secrets & keystores (NEVER commit)
+.env
+.env.*
+!.env.example
+key.json
+*key*.json
+imported.json
+
+# Runtime state, locks, and logs
+state/
+logs/
+*.log
+*.lock
+
+# Local scratch / unrelated files
+issue-*.json
+flop-channels.json
+check-flop-channel.mjs
+node_modules/
