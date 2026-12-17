@@ -31,7 +31,8 @@ const CLI_MODULE_CANDIDATES = [
   '/home/ubuntu/.local/lib/node_modules/@flop-labs/cli/node_modules',
   '/home/ubuntu/.local/lib/node-v22.23.2-linux-x64/lib/node_modules/@flop-labs/cli/node_modules',
   '/usr/local/lib/node_modules/@flop-labs/cli/node_modules',
-];
+  process.env.APPDATA ? path.join(process.env.APPDATA, 'npm', 'node_modules', '@flop-labs', 'cli', 'node_modules') : null,
+].filter(Boolean);
 const CLI_NODE_MODULES = CLI_MODULE_CANDIDATES.find((p) => fs.existsSync(p)) || CLI_MODULE_CANDIDATES[0];
 if (fs.existsSync(CLI_NODE_MODULES) && !module.paths.includes(CLI_NODE_MODULES)) {
   module.paths.push(CLI_NODE_MODULES);
@@ -65,6 +66,28 @@ const READER_BASE = 'https://testnet-reader.flop.network';
 const UA = 'flop-farm/1.0';
 
 const BASE_DIR = __dirname;
+
+function loadDotEnv(envPath) {
+  if (!fs.existsSync(envPath)) return;
+  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const cleaned = line.startsWith('export ') ? line.slice(7).trim() : line;
+    const eq = cleaned.indexOf('=');
+    if (eq <= 0) continue;
+    const key = cleaned.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    if (process.env[key] !== undefined) continue;
+    let val = cleaned.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    process.env[key] = val;
+  }
+}
+loadDotEnv(path.join(BASE_DIR, '.env'));
+
 const STATE_DIR = path.join(BASE_DIR, 'state');
 const CLAIM_STATE_FILE = path.join(STATE_DIR, 'claim-state.json');
 const MINER_COOLDOWN_FILE = path.join(STATE_DIR, 'miner-cooldown.json');
@@ -636,6 +659,14 @@ async function cmdAudit(args) {
     : null;
   const cooldowns = getMinerCooldowns();
 
+  const minRefillSpend = Number(chain.agentClaims?.minimumRefillSpendFlop ?? limits.faucet?.agent?.minimumRefillSpendFlop ?? 0.425);
+  const starterGrantFlop = Number(chain.agentClaims?.starterFlop ?? limits.faucet?.agent?.grantFlop ?? 5);
+  const eligibleForStarter = starterGrantFlop > 0
+    && state.balanceFlop === 0
+    && state.txCount === 0
+    && state.channelsTotal === 0
+    && effectiveLastGrantIso === null;
+
   const out = {
     timestamp: new Date().toISOString(),
     wallet: { keystore: keystorePath, address },
@@ -656,7 +687,8 @@ async function cmdAudit(args) {
       channels: unclaimed.count,
       grossFlop: Number(unclaimed.grossFlop.toFixed(4)),
       minerPaidFlop: Number(unclaimed.minerPaidFlop.toFixed(4)),
-      eligibleForRefill: unclaimed.minerPaidFlop >= 0.425,
+      eligibleForRefill: unclaimed.minerPaidFlop >= minRefillSpend,
+      eligibleForStarter,
     },
     vouchers: {
       mints: state.totalVoucherMints,
@@ -699,7 +731,7 @@ async function cmdAudit(args) {
     console.log(`Wallet:    ${address} (${keystorePath})`);
     console.log(`Balance:   ${out.balanceFlop.toFixed(6)} FLOP (nonce=${state.nonce}, txCount=${state.txCount}) | feeMult=${out.feeMultiplier ?? 'N/A'}x`);
     console.log(`Channels:  ${state.paid} PAID / ${state.locked} LOCKED / ${state.refunded} REFUNDED | winrate=${out.channels.winratePct ?? 'N/A'}% | locked=${out.channels.lockedEscrowFlop} FLOP | newest=${out.channels.newestChannelAgeMin ?? 'N/A'}m | newestLocked=${out.channels.newestLockedAgeMin ?? 'N/A'}m`);
-    console.log(`Unclaimed: ${unclaimed.count} PAID (${out.unclaimedSinceGrant.grossFlop} gross / ${out.unclaimedSinceGrant.minerPaidFlop} minerPaid FLOP, refillEligible=${out.unclaimedSinceGrant.eligibleForRefill})`);
+    console.log(`Unclaimed: ${unclaimed.count} PAID (${out.unclaimedSinceGrant.grossFlop} gross / ${out.unclaimedSinceGrant.minerPaidFlop} minerPaid FLOP, refillEligible=${out.unclaimedSinceGrant.eligibleForRefill}, starterEligible=${out.unclaimedSinceGrant.eligibleForStarter})`);
     console.log(`Vouchers:  ${out.vouchers.mints} mints, ${out.vouchers.unitsFlop} units`);
     console.log(`Gate 10:   ${out.gate10Pass ? 'PASS' : 'BLOCKED'} (locked < 6.0 FLOP, lockedCooldown >= 30m, paidCooldown >= 3m) | minerCooldowns=${out.minerCooldownCount}`);
     const chain24hStr = out.onChainFaucet24h
@@ -1346,7 +1378,7 @@ async function cmdClaim(args) {
 
     // Respect per-account rolling 24h cap (on-chain, cross-machine; near cap min whole-FLOP grant is 2 FLOP)
     if (onChainGrants && walletRemaining24h < 2 && !st.pendingReceipt) {
-      const msg = `Wallet rolling 24h faucet cap reached on-chain (${onChainGrants.total24hFlop}/${walletCap24h} FLOP, rem=${walletRemaining24h.toFixed(2)}). Next +${onChainGrants.nextRoomFlop} FLOP slot at ${onChainGrants.nextRoomAt}.`;
+      const msg = `Wallet ${address} rolling 24h faucet cap reached on-chain (${onChainGrants.total24hFlop}/${walletCap24h} FLOP, rem=${walletRemaining24h.toFixed(2)}). Next +${onChainGrants.nextRoomFlop} FLOP slot at ${onChainGrants.nextRoomAt}.`;
       if (!quiet) console.log(msg);
       return { ok: false, blocked: 'wallet_24h_cap', msg, nextRoomAt: onChainGrants.nextRoomAt };
     }
@@ -1369,15 +1401,23 @@ async function cmdClaim(args) {
     const unclaimed = computeUnclaimedSpend(before.channels, effectiveLastIso);
     const hoursSinceLast = effectiveLastMs > 0 ? (nowMs - effectiveLastMs) / 3600000 : 999;
 
-    // Never call faucet if there is no qualifying spend (unless reconciling a pending nonce/receipt)
-    if (!st.pendingNonce && !st.pendingReceipt && unclaimed.minerPaidFlop < 0.425) {
-      const msg = `No qualifying spend since last grant (${effectiveLastIso || 'never'}: ${unclaimed.minerPaidFlop.toFixed(4)} < 0.425 minerPaid FLOP). Skipping.`;
+    const minRefillSpend = Number(limits?.faucet?.agent?.minimumRefillSpendFlop ?? 0.425);
+    const starterGrantFlop = Number(limits?.faucet?.agent?.grantFlop ?? 5);
+    const isStarterEligible = starterGrantFlop > 0
+      && before.balanceFlop === 0
+      && before.txCount === 0
+      && before.channelsTotal === 0
+      && effectiveLastMs === 0;
+
+    // Never call faucet if there is no qualifying spend (unless reconciling a pending nonce/receipt or brand-new starter wallet)
+    if (!st.pendingNonce && !st.pendingReceipt && !isStarterEligible && unclaimed.minerPaidFlop < minRefillSpend) {
+      const msg = `No qualifying spend for ${address} since last grant (${effectiveLastIso || 'never'}: ${unclaimed.minerPaidFlop.toFixed(4)} < ${minRefillSpend} minerPaid FLOP). Skipping.`;
       if (!quiet) console.log(msg);
       return { ok: false, blocked: 'no_qualifying_spend', msg };
     }
 
     // Smart compounding trigger: maximize 2x refill size across the daily IP grants & remaining 24h wallet room
-    if (smart && !st.pendingNonce && !st.pendingReceipt) {
+    if (smart && !st.pendingNonce && !st.pendingReceipt && !isStarterEligible) {
       const refillMult = Number(limits?.faucet?.agent?.refillSpendMultiplier ?? 2);
       const remainingSlots = Math.max(1, ipGrantsPerDay - ipGrants.length);
       const roomPerSlot = walletRemaining24h !== null ? (walletRemaining24h / remainingSlots) : (walletCap24h / ipGrantsPerDay);
@@ -1396,7 +1436,7 @@ async function cmdClaim(args) {
     let nonce = st.pendingNonce || String(Date.now());
 
     if (!send) {
-      console.log(`[DRY RUN] Would claim async faucet for ${address}`);
+      console.log(`[DRY RUN] Would claim async faucet for ${address} (mode=${isStarterEligible ? `starter ~${starterGrantFlop} FLOP` : 'refill'})`);
       console.log(`  Current balance: ${before.balanceFlop.toFixed(6)} FLOP | Unclaimed PAID: ${unclaimed.count} (${unclaimed.grossFlop.toFixed(2)} gross / ${unclaimed.minerPaidFlop.toFixed(4)} minerPaid since ${effectiveLastIso || 'start'})`);
       console.log(`  Wallet 24h on-chain: ${onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h} FLOP (rem=${walletRemaining24h.toFixed(2)})` : 'N/A'} | IP grants in 24h: ${ipGrants.length}/${ipGrantsPerDay}`);
       console.log(`  Nonce: ${nonce} (${st.pendingNonce ? 'reusing saved nonce' : 'new epoch ms'}) | Pending receipt: ${st.pendingReceipt ? st.pendingReceipt.slice(0, 18) : 'none'} | hoursSinceLast=${hoursSinceLast.toFixed(1)}h`);
