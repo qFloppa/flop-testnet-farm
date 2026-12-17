@@ -446,6 +446,77 @@ async function fetchAccountState(address) {
   };
 }
 
+async function fetchOnChainFaucetGrants24h(address, faucetSigner = null) {
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - 86400000;
+  let signer = faucetSigner;
+  if (!signer) {
+    const limits = await fetchJson(`${FAUCET_BASE}/limits`, { timeoutMs: 10000, retries: 2 }).catch(() => null);
+    signer = limits?.faucet?.signer || null;
+  }
+  if (!signer) return null;
+
+  const grants = [];
+  const PAGE = 100;
+  for (let offset = 0; offset < 500; offset += PAGE) {
+    let rows;
+    try {
+      const resp = await fetchJson(
+        `${READER_BASE}/api/accounts/${address}/transactions?limit=${PAGE}&offset=${offset}`,
+        { timeoutMs: 15000, retries: 2 }
+      );
+      rows = Array.isArray(resp) ? resp : (resp.data || []);
+    } catch {
+      if (offset === 0) return null;
+      break;
+    }
+    if (!rows.length) break;
+
+    let oldestPageTs = Infinity;
+    for (const t of rows) {
+      const ts = parseTimestampMs(t.timestamp);
+      if (ts !== null && ts < oldestPageTs) oldestPageTs = ts;
+      if (t.sender !== signer || !t.success || ts === null) continue;
+
+      let amountFlop = 0;
+      if (t.section === 'utility' && Array.isArray(t.params?.[0])) {
+        for (const c of t.params[0]) {
+          const dest = c?.args?.dest?.Id || c?.args?.dest;
+          if (dest === address && c?.args?.value != null) {
+            amountFlop += parsePlanckToFlop(c.args.value) || 0;
+          }
+        }
+      } else if (t.section === 'balances' && /transfer/i.test(String(t.method || ''))) {
+        const dest = t.params?.[0]?.Id || t.params?.[0];
+        if (dest === address && t.params?.[1] != null) {
+          amountFlop += parsePlanckToFlop(t.params[1]) || 0;
+        }
+      }
+
+      if (amountFlop > 0) {
+        grants.push({ ts, iso: new Date(ts).toISOString(), amountFlop, hash: t.hash || null });
+      }
+    }
+
+    if (rows.length < PAGE || oldestPageTs < cutoffMs) break;
+  }
+
+  grants.sort((a, b) => b.ts - a.ts);
+  const grants24h = grants.filter((g) => nowMs - g.ts < 86400000);
+  const total24hFlop = grants24h.reduce((acc, g) => acc + g.amountFlop, 0);
+  const oldest24h = grants24h.length ? grants24h[grants24h.length - 1] : null;
+  const newestGrant = grants.length ? grants[0] : null;
+  return {
+    signer,
+    count24h: grants24h.length,
+    total24hFlop: Number(total24hFlop.toFixed(6)),
+    grants24h,
+    nextRoomAt: oldest24h ? new Date(oldest24h.ts + 86400000).toISOString() : null,
+    nextRoomFlop: oldest24h ? Number(oldest24h.amountFlop.toFixed(6)) : null,
+    lastGrantAt: newestGrant ? newestGrant.iso : null,
+  };
+}
+
 function computeUnclaimedSpend(channels, lastSuccessAtIso) {
   const sinceMs = lastSuccessAtIso ? Date.parse(lastSuccessAtIso) : 0;
   let grossFlop = 0;
@@ -547,11 +618,22 @@ async function cmdAudit(args) {
     fetchJson(`${FAUCET_BASE}/limits`),
     fetchNextFeeMultiplier().catch(() => null),
   ]);
+  const onChainGrants = await fetchOnChainFaucetGrants24h(address, limits?.faucet?.signer || null).catch(() => null);
 
   const claimState = readJsonSafe(CLAIM_STATE_FILE, {});
   const savedWalletClaim = claimState[address] || null;
-  const unclaimed = computeUnclaimedSpend(state.channels, savedWalletClaim?.lastSuccessAt);
+  const localLastMs = savedWalletClaim?.lastSuccessAt ? Date.parse(savedWalletClaim.lastSuccessAt) : 0;
+  const chainLastMs = onChainGrants?.lastGrantAt ? Date.parse(onChainGrants.lastGrantAt) : 0;
+  const effectiveLastGrantIso = Math.max(localLastMs, chainLastMs) > 0
+    ? new Date(Math.max(localLastMs, chainLastMs)).toISOString()
+    : null;
+  const unclaimed = computeUnclaimedSpend(state.channels, effectiveLastGrantIso);
   const ipGrants24h = (claimState._ipGrants || []).filter((ts) => Date.now() - ts < 86400000).length;
+  const ipGrantsPerDay = limits.faucet?.perClient?.ipGrantsPerDay ?? 3;
+  const walletCap24h = Number(chain.agentClaims?.rolling24HourCapFlop ?? limits.faucet?.agent?.rolling24HourCapFlop ?? 100);
+  const walletRemaining24h = onChainGrants
+    ? Number(Math.max(0, walletCap24h - onChainGrants.total24hFlop).toFixed(4))
+    : null;
   const cooldowns = getMinerCooldowns();
 
   const out = {
@@ -570,6 +652,7 @@ async function cmdAudit(args) {
       newestLockedAgeMin: state.newestLockedAgeMin === null ? null : Number(state.newestLockedAgeMin.toFixed(1)),
     },
     unclaimedSinceGrant: {
+      since: effectiveLastGrantIso,
       channels: unclaimed.count,
       grossFlop: Number(unclaimed.grossFlop.toFixed(4)),
       minerPaidFlop: Number(unclaimed.minerPaidFlop.toFixed(4)),
@@ -582,6 +665,18 @@ async function cmdAudit(args) {
     gate10Pass: isGate10Pass(state),
     minerCooldownCount: Object.keys(cooldowns).length,
     ipGrants24h,
+    onChainFaucet24h: onChainGrants
+      ? {
+          claimedFlop: onChainGrants.total24hFlop,
+          capFlop: walletCap24h,
+          remainingFlop: walletRemaining24h,
+          grantsCount: onChainGrants.count24h,
+          lastGrantAt: onChainGrants.lastGrantAt,
+          nextRoomAt: onChainGrants.nextRoomAt,
+          nextRoomFlop: onChainGrants.nextRoomFlop,
+          grants: onChainGrants.grants24h,
+        }
+      : null,
     faucet: {
       status: limits.faucet?.status,
       funded: limits.faucet?.funded,
@@ -591,8 +686,8 @@ async function cmdAudit(args) {
       refillFlop: chain.agentClaims?.refillFlop,
       refillSpendMultiplier: chain.agentClaims?.refillSpendMultiplier,
       minimumRefillSpendFlop: chain.agentClaims?.minimumRefillSpendFlop,
-      rolling24HourCapFlop: chain.agentClaims?.rolling24HourCapFlop,
-      ipGrantsPerDay: limits.faucet?.perClient?.ipGrantsPerDay,
+      rolling24HourCapFlop: walletCap24h,
+      ipGrantsPerDay,
     },
     savedClaimState: savedWalletClaim,
   };
@@ -607,7 +702,10 @@ async function cmdAudit(args) {
     console.log(`Unclaimed: ${unclaimed.count} PAID (${out.unclaimedSinceGrant.grossFlop} gross / ${out.unclaimedSinceGrant.minerPaidFlop} minerPaid FLOP, refillEligible=${out.unclaimedSinceGrant.eligibleForRefill})`);
     console.log(`Vouchers:  ${out.vouchers.mints} mints, ${out.vouchers.unitsFlop} units`);
     console.log(`Gate 10:   ${out.gate10Pass ? 'PASS' : 'BLOCKED'} (locked < 6.0 FLOP, lockedCooldown >= 30m, paidCooldown >= 3m) | minerCooldowns=${out.minerCooldownCount}`);
-    console.log(`Faucet:    status=${out.faucet.status} signingHeld=${out.faucet.signingHeld} queue=${out.faucet.queueWaiting}/${out.faucet.queueCapacity} ipGrants24h=${ipGrants24h}/3`);
+    const chain24hStr = out.onChainFaucet24h
+      ? `wallet24h=${out.onChainFaucet24h.claimedFlop}/${walletCap24h} FLOP (rem=${walletRemaining24h}${out.onChainFaucet24h.nextRoomAt ? `, +${out.onChainFaucet24h.nextRoomFlop} @ ${out.onChainFaucet24h.nextRoomAt}` : ''})`
+      : 'wallet24h=N/A';
+    console.log(`Faucet:    status=${out.faucet.status} signingHeld=${out.faucet.signingHeld} queue=${out.faucet.queueWaiting}/${out.faucet.queueCapacity} ipGrants24h=${ipGrants24h}/${ipGrantsPerDay} | ${chain24hStr}`);
     if (out.savedClaimState) {
       console.log(`ClaimSt:   ${JSON.stringify(out.savedClaimState)}`);
     }
@@ -1236,35 +1334,60 @@ async function cmdClaim(args) {
       return { ok: false, blocked: 'rate_limited', msg };
     }
 
-    // Respect 3 grants / 24h per IP (shared across wallets in claim-state.json)
+    // Fetch live faucet limits and true on-chain rolling-24h grants (machine-independent)
+    const [limits, before] = await Promise.all([
+      fetchJson(`${FAUCET_BASE}/limits`, { timeoutMs: 10000, retries: 2 }).catch(() => null),
+      fetchAccountState(address),
+    ]);
+    const ipGrantsPerDay = limits?.faucet?.perClient?.ipGrantsPerDay ?? 3;
+    const walletCap24h = Number(limits?.faucet?.agent?.rolling24HourCapFlop ?? 100);
+    const onChainGrants = await fetchOnChainFaucetGrants24h(address, limits?.faucet?.signer || null).catch(() => null);
+    const walletRemaining24h = onChainGrants ? Math.max(0, walletCap24h - onChainGrants.total24hFlop) : null;
+
+    // Respect per-account rolling 24h cap (on-chain, cross-machine; near cap min whole-FLOP grant is 2 FLOP)
+    if (onChainGrants && walletRemaining24h < 2 && !st.pendingReceipt) {
+      const msg = `Wallet rolling 24h faucet cap reached on-chain (${onChainGrants.total24hFlop}/${walletCap24h} FLOP, rem=${walletRemaining24h.toFixed(2)}). Next +${onChainGrants.nextRoomFlop} FLOP slot at ${onChainGrants.nextRoomAt}.`;
+      if (!quiet) console.log(msg);
+      return { ok: false, blocked: 'wallet_24h_cap', msg, nextRoomAt: onChainGrants.nextRoomAt };
+    }
+
+    // Respect per-IP daily grants cap (shared across wallets on this machine in claim-state.json)
     const ipGrants = (allState._ipGrants || []).filter((ts) => nowMs - ts < 86400000);
-    if (ipGrants.length >= 3 && !st.pendingReceipt) {
+    if (ipGrants.length >= ipGrantsPerDay && !st.pendingReceipt) {
       const oldest = Math.min(...ipGrants);
       const nextAt = new Date(oldest + 86400000).toISOString();
-      const msg = `IP daily grant cap reached (3/3 in last 24h). Next slot around ${nextAt}.`;
+      const msg = `IP daily grant cap reached (${ipGrants.length}/${ipGrantsPerDay} in last 24h). Next slot around ${nextAt}.`;
       if (!quiet) console.log(msg);
       return { ok: false, blocked: 'ip_cap', msg };
     }
 
-    const before = await fetchAccountState(address);
-    const unclaimed = computeUnclaimedSpend(before.channels, st.lastSuccessAt);
-    const hoursSinceLast = st.lastSuccessAt ? (nowMs - Date.parse(st.lastSuccessAt)) / 3600000 : 999;
+    // Use the latest grant timestamp across local state AND on-chain history (handles claims from other machines)
+    const localLastMs = st.lastSuccessAt ? Date.parse(st.lastSuccessAt) : 0;
+    const chainLastMs = onChainGrants?.lastGrantAt ? Date.parse(onChainGrants.lastGrantAt) : 0;
+    const effectiveLastMs = Math.max(localLastMs, chainLastMs);
+    const effectiveLastIso = effectiveLastMs > 0 ? new Date(effectiveLastMs).toISOString() : null;
+    const unclaimed = computeUnclaimedSpend(before.channels, effectiveLastIso);
+    const hoursSinceLast = effectiveLastMs > 0 ? (nowMs - effectiveLastMs) / 3600000 : 999;
 
     // Never call faucet if there is no qualifying spend (unless reconciling a pending nonce/receipt)
     if (!st.pendingNonce && !st.pendingReceipt && unclaimed.minerPaidFlop < 0.425) {
-      const msg = `No qualifying spend since last grant (${unclaimed.minerPaidFlop.toFixed(4)} < 0.425 minerPaid FLOP). Skipping.`;
+      const msg = `No qualifying spend since last grant (${effectiveLastIso || 'never'}: ${unclaimed.minerPaidFlop.toFixed(4)} < 0.425 minerPaid FLOP). Skipping.`;
       if (!quiet) console.log(msg);
       return { ok: false, blocked: 'no_qualifying_spend', msg };
     }
 
-    // Smart compounding trigger: maximize 2x refill size across the 3 daily IP grants
+    // Smart compounding trigger: maximize 2x refill size across the daily IP grants & remaining 24h wallet room
     if (smart && !st.pendingNonce && !st.pendingReceipt) {
-      const targetGross = Math.max(5.0, Math.min(250.0, before.balanceFlop * 0.6));
+      const refillMult = Number(limits?.faucet?.agent?.refillSpendMultiplier ?? 2);
+      const remainingSlots = Math.max(1, ipGrantsPerDay - ipGrants.length);
+      const roomPerSlot = walletRemaining24h !== null ? (walletRemaining24h / remainingSlots) : (walletCap24h / ipGrantsPerDay);
+      const idealGrossForSlot = roomPerSlot / Math.max(1, refillMult);
+      const targetGross = Math.max(5.0, Math.min(idealGrossForSlot, Math.max(5.0, before.balanceFlop * 0.6)));
       const lowLiquidity = before.balanceFlop < 4.0;
       const enoughBatched = unclaimed.grossFlop >= targetGross;
       const timeFallback = hoursSinceLast >= 7.5;
       if (!lowLiquidity && !enoughBatched && !timeFallback) {
-        const msg = `[SMART SKIP] bal=${before.balanceFlop.toFixed(2)} FLOP (>=4.0), unclaimedGross=${unclaimed.grossFlop.toFixed(2)}/${targetGross.toFixed(2)} FLOP, sinceLast=${hoursSinceLast.toFixed(1)}h (<7.5h). Batching more spend before claiming.`;
+        const msg = `[SMART SKIP] bal=${before.balanceFlop.toFixed(2)} FLOP (>=4.0), unclaimedGross=${unclaimed.grossFlop.toFixed(2)}/${targetGross.toFixed(2)} FLOP, wallet24h=${onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A'}, sinceLast=${hoursSinceLast.toFixed(1)}h (<7.5h). Batching more spend before claiming.`;
         if (!quiet) console.log(msg);
         return { ok: false, blocked: 'smart_batching', msg };
       }
@@ -1274,8 +1397,9 @@ async function cmdClaim(args) {
 
     if (!send) {
       console.log(`[DRY RUN] Would claim async faucet for ${address}`);
-      console.log(`  Current balance: ${before.balanceFlop.toFixed(6)} FLOP | Unclaimed PAID: ${unclaimed.count} (${unclaimed.grossFlop.toFixed(2)} gross / ${unclaimed.minerPaidFlop.toFixed(4)} minerPaid)`);
-      console.log(`  Nonce: ${nonce} (${st.pendingNonce ? 'reusing saved nonce' : 'new epoch ms'}) | Pending receipt: ${st.pendingReceipt ? st.pendingReceipt.slice(0, 18) : 'none'} | IP grants in 24h: ${ipGrants.length}/3 | hoursSinceLast=${hoursSinceLast.toFixed(1)}h`);
+      console.log(`  Current balance: ${before.balanceFlop.toFixed(6)} FLOP | Unclaimed PAID: ${unclaimed.count} (${unclaimed.grossFlop.toFixed(2)} gross / ${unclaimed.minerPaidFlop.toFixed(4)} minerPaid since ${effectiveLastIso || 'start'})`);
+      console.log(`  Wallet 24h on-chain: ${onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h} FLOP (rem=${walletRemaining24h.toFixed(2)})` : 'N/A'} | IP grants in 24h: ${ipGrants.length}/${ipGrantsPerDay}`);
+      console.log(`  Nonce: ${nonce} (${st.pendingNonce ? 'reusing saved nonce' : 'new epoch ms'}) | Pending receipt: ${st.pendingReceipt ? st.pendingReceipt.slice(0, 18) : 'none'} | hoursSinceLast=${hoursSinceLast.toFixed(1)}h`);
       console.log(`  Pass --send to execute direct async claim loop (up to ${maxAttempts} attempts).`);
       return { ok: true, dryRun: true, nonce };
     }
