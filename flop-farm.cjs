@@ -50,7 +50,14 @@ async function loadFlopSdk() {
 
 const GENESIS_HASH = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
 const FAUCET_BASE = 'https://faucet.flop.network';
-const FLOPMESH_MINERS = 'https://flopmesh.com/api/miners';
+const MINER_DIRECTORIES = [
+  { name: 'flopmesh', url: 'https://flopmesh.com/api/miners' },
+  { name: 'tensormesh', url: 'https://flop.tensormesh.app/api/miners' },
+  { name: 'outcrop', url: 'https://m1.flop.outcrop.vc/api/miners' },
+  { name: 'sslip', url: 'https://live.138-201-203-184.sslip.io/api/miners' },
+  { name: 'hayes', url: 'https://hayesfloptribe.com/api/miners' },
+];
+const MODEL_SIZE_RANK = ['32b', '14b', '8b', '4b'];
 const MAILBOX_BASE = 'https://mailbox.testnet.flop.network';
 const GATEWAY_MODELS = 'https://gateway.testnet.flop.network/v1/models';
 const FLOPSCAN_BASE = 'https://testnet.flopscan.io';
@@ -608,14 +615,31 @@ async function cmdAudit(args) {
   return out;
 }
 
-async function discoverCandidates({ minEscrow, maxEscrow, minOffers = 2, minSlots = 5, maxInProgress = 20, skipProof = false }) {
-  const [minersResp, modelsResp] = await Promise.all([
-    fetchJson(FLOPMESH_MINERS),
+function modelSizeRank(slug) {
+  const s = String(slug || '').toLowerCase();
+  const idx = MODEL_SIZE_RANK.findIndex((tag) => s.includes(tag));
+  return idx < 0 ? MODEL_SIZE_RANK.length : idx;
+}
+
+async function discoverCandidates({
+  minEscrow,
+  maxEscrow,
+  minOffers = 2,
+  minSlots = 5,
+  maxInProgress = 20,
+  minReliability = 55.0,
+  skipProof = false,
+}) {
+  const [modelsResp, ...dirSettled] = await Promise.all([
     fetchJson(GATEWAY_MODELS),
+    ...MINER_DIRECTORIES.map((d) =>
+      fetchJson(d.url, { timeoutMs: 10000, retries: 1 })
+        .then((resp) => ({ dir: d.name, rows: Array.isArray(resp) ? resp : (resp.data || []) }))
+        .catch(() => ({ dir: d.name, rows: [], failed: true }))
+    ),
   ]);
 
   const cooldowns = getMinerCooldowns();
-  const miners = minersResp.data || [];
   const models = modelsResp.data || [];
   const hashToSlug = new Map();
   for (const m of models) {
@@ -623,26 +647,59 @@ async function discoverCandidates({ minEscrow, maxEscrow, minOffers = 2, minSlot
     if (mh && m.id) hashToSlug.set(mh.toLowerCase(), m.id);
   }
 
-  // Gates 1-5 prefilter (tightened: slots >= minSlots, in_progress <= maxInProgress, not on 60m cooldown)
+  // Merge and deduplicate miners across all live public directories
+  const seen = new Map();
+  const dirCounts = {};
+  for (const entry of dirSettled) {
+    dirCounts[entry.dir] = entry.failed ? 'err' : entry.rows.length;
+    for (const raw of entry.rows) {
+      const minerAddr = raw.miner || raw.minerAddress;
+      if (!minerAddr || seen.has(minerAddr)) continue;
+      seen.set(minerAddr, { ...raw, miner: minerAddr, _dir: entry.dir });
+    }
+  }
+  const miners = [...seen.values()];
+
+  // Gates 1-5 prefilter across heterogeneous directory schemas
   const prefiltered = [];
   for (const m of miners) {
-    if (!m.ready || m.gasPaused) continue;
+    if (m.ready === false || m.workerReady === false) continue;
+    if (m.gasPaused === true || m.tempPaused === true) continue;
+    if (m.acceptingNow === false) continue;
     if (cooldowns[m.miner]) continue;
-    const slots = m.capacity_free_slots;
-    const inProg = m.in_progress;
-    const slug = hashToSlug.get((m.modelHash || '').toLowerCase()) || m.model || m.modelId;
-    if (slots >= minSlots && inProg <= maxInProgress && m.endpoint && slug) {
-      prefiltered.push({ m, slug });
+
+    const ep = (m.endpoint || '').replace(/\/$/, '');
+    if (!ep) continue;
+
+    const rawSlots = m.capacity_free_slots ?? m.free_slots ?? m.freeSeats;
+    const slots = Number.isFinite(Number(rawSlots)) && rawSlots !== null && rawSlots !== undefined ? Number(rawSlots) : null;
+    if (slots !== null && slots < minSlots) continue;
+
+    const rawInProg = m.in_progress ?? m.inProgress;
+    let inProg = Number.isFinite(Number(rawInProg)) && rawInProg !== null && rawInProg !== undefined ? Number(rawInProg) : null;
+    if (inProg === null && slots !== null && Number.isFinite(Number(m.total_slots))) {
+      inProg = Math.max(0, Number(m.total_slots) - slots);
     }
+    if (inProg !== null && inProg > maxInProgress) continue;
+
+    const slug = hashToSlug.get((m.modelHash || '').toLowerCase()) || m.model || m.modelId;
+    if (!slug) continue;
+
+    // Fast skip if directory explicitly advertises a floor above maxEscrow
+    const dirFloor = Number(m.offerMinEscrowFlop ?? m.signedOfferFloorFlop ?? m.minEscrowFlop ?? m.min_escrow_flop ?? 0);
+    if (Number.isFinite(dirFloor) && dirFloor > maxEscrow) continue;
+
+    const shortName = m.name || m.id || ep.replace(/^https?:\/\//, '').split('.')[0];
+    prefiltered.push({ m, slug, ep, slots, inProg, label: `${m._dir}:${shortName}` });
   }
 
   const nowMs = Date.now();
   const results = [];
-  const CONCURRENCY = 8;
+  const CONCURRENCY = 10;
 
   for (let i = 0; i < prefiltered.length; i += CONCURRENCY) {
     const batch = prefiltered.slice(i, i + CONCURRENCY);
-    const evaluated = await Promise.all(batch.map(async ({ m, slug }) => {
+    const evaluated = await Promise.all(batch.map(async ({ m, slug, ep, slots, inProg, label }) => {
       try {
         const resp = await fetchJson(`${MAILBOX_BASE}/api/session-offers?miner=${m.miner}&limit=10`, { timeoutMs: 12000, retries: 2 });
         const offers = resp.data || [];
@@ -652,7 +709,8 @@ async function discoverCandidates({ minEscrow, maxEscrow, minOffers = 2, minSlot
         const matching = offers.filter((o) => {
           const of = o.offer || {};
           const esc = parsePlanckToFlop(of.minEscrow);
-          return (of.modelHash || '').toLowerCase() === mh && esc !== null && esc >= minEscrow && esc <= maxEscrow;
+          const hashOk = !mh || (of.modelHash || '').toLowerCase() === mh;
+          return hashOk && esc !== null && esc >= minEscrow && esc <= maxEscrow;
         });
         if (matching.length < minOffers) return null;
 
@@ -664,28 +722,29 @@ async function discoverCandidates({ minEscrow, maxEscrow, minOffers = 2, minSlot
         const timeout = Number(rel.timeoutCount || 0);
         const total = settled + timeout;
         const ratio = total > 0 ? (settled / total) * 100 : 0;
-        if (total === 0 || ratio < 55.0) return null;
+        if (total === 0 || ratio < minReliability) return null;
 
         const recentMs = parseTimestampMs(facts.recentPaidSettlementAt);
         const ageMin = recentMs ? (nowMs - recentMs) / 60000 : null;
         if (ageMin === null || ageMin > 30.0) return null;
 
-        const probe = await probeEndpoint(m.endpoint, { miner: m.miner, modelSlug: slug, skipProof });
+        const probe = await probeEndpoint(ep, { miner: m.miner, modelSlug: slug, skipProof });
         if (!probe.ok) return null;
 
         const minOfferEscrow = Math.min(...matching.map((o) => parsePlanckToFlop(o.offer.minEscrow)));
         return {
-          name: m.name,
+          name: label,
+          dir: m._dir,
           miner: m.miner,
-          endpoint: m.endpoint,
+          endpoint: ep,
           slug,
           offerCount: matching.length,
           escrow: minOfferEscrow,
           ratio,
           settled,
           total,
-          slots: m.capacity_free_slots,
-          inProgress: m.in_progress,
+          slots,
+          inProgress: inProg,
           ageMin,
           probe: probe.detail,
           prefetchedOffers: matching,
@@ -697,17 +756,25 @@ async function discoverCandidates({ minEscrow, maxEscrow, minOffers = 2, minSlot
     for (const r of evaluated) if (r) results.push(r);
   }
 
-  // Sort per operator prompt: lowest in_progress -> most slots -> cheapest escrow (prefer multi-offer when ratio >= 60%)
+  // Sort: highest reliability tier (5% buckets) -> larger model (32b > 14b > 8b > 4b for more Gn) -> lowest in_progress -> most slots -> cheapest floor
   results.sort((a, b) => {
-    const aGoodMulti = (a.offerCount >= 2 && a.ratio >= 60.0) ? 0 : 1;
-    const bGoodMulti = (b.offerCount >= 2 && b.ratio >= 60.0) ? 0 : 1;
-    if (aGoodMulti !== bGoodMulti) return aGoodMulti - bGoodMulti;
-    if (a.inProgress !== b.inProgress) return a.inProgress - b.inProgress;
-    if (b.slots !== a.slots) return b.slots - a.slots;
+    const aTier = Math.floor(a.ratio / 5);
+    const bTier = Math.floor(b.ratio / 5);
+    if (bTier !== aTier) return bTier - aTier;
+    const aSize = modelSizeRank(a.slug);
+    const bSize = modelSizeRank(b.slug);
+    if (aSize !== bSize) return aSize - bSize;
+    const aInProg = a.inProgress ?? 5;
+    const bInProg = b.inProgress ?? 5;
+    if (aInProg !== bInProg) return aInProg - bInProg;
+    const aSlots = a.slots ?? 5;
+    const bSlots = b.slots ?? 5;
+    if (bSlots !== aSlots) return bSlots - aSlots;
+    if (b.ratio !== a.ratio) return b.ratio - a.ratio;
     return a.escrow - b.escrow;
   });
 
-  return { totalFlopmesh: miners.length, passedPre: prefiltered.length, candidates: results };
+  return { totalDiscovered: miners.length, dirCounts, passedPre: prefiltered.length, candidates: results };
 }
 
 function startReverseOfferProxy(fallbackOffers = null) {
@@ -901,6 +968,7 @@ async function cmdSpend(args) {
   const minOffers = Number(args['min-offers'] ?? 2);
   const minSlots = Number(args['min-slots'] ?? 5);
   const maxInProgress = Number(args['max-in-progress'] ?? 20);
+  const minReliability = Number(args['min-reliability'] ?? 55.0);
   const maxDuration = Number(args['max-duration'] ?? 900);
   const maxTokens = Number(args['max-tokens'] ?? 1024);
   const via = args.via || 'offer';
@@ -963,23 +1031,25 @@ async function cmdSpend(args) {
       return { ok: false, blocked: 'balance', msg };
     }
 
-    // Discover miners whose offer floor <= targetEscrow (you can lock larger escrow than a miner's minEscrow floor)
-    const offerMinFloor = 0.5;
+    // Discover miners across all public directories whose offer floor <= targetEscrow (lower floor is fine; we lock targetEscrow)
+    const offerMinFloor = 0;
     const disc = await discoverCandidates({
       minEscrow: offerMinFloor,
       maxEscrow: targetEscrow,
       minOffers,
       minSlots,
       maxInProgress,
+      minReliability,
       skipProof,
     });
 
     if (!quiet || !send) {
+      const dirSummary = Object.entries(disc.dirCounts).map(([k, v]) => `${k}=${v}`).join(' ');
       console.log(`Wallet: ${address} | Balance: ${state.balanceFlop.toFixed(6)} FLOP | Locked: ${state.lockedEscrowFlop.toFixed(2)} FLOP | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x)`);
-      console.log(`Sizing: targetEscrow=${targetEscrow.toFixed(2)} FLOP | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens}`);
-      console.log(`Discovery: ${disc.totalFlopmesh} flopmesh -> ${disc.passedPre} passed G1-5 -> ${disc.candidates.length} passed ALL 10 GATES (offer floor <= ${targetEscrow.toFixed(2)} FLOP)`);
+      console.log(`Sizing: targetEscrow=${targetEscrow.toFixed(2)} FLOP | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minRel=${minReliability}%`);
+      console.log(`Discovery: ${disc.totalDiscovered} unique (${dirSummary}) -> ${disc.passedPre} passed G1-5 -> ${disc.candidates.length} passed ALL 10 GATES (offer floor <= ${targetEscrow.toFixed(2)} FLOP)`);
       for (const c of disc.candidates.slice(0, 10)) {
-        console.log(`  ${c.name.padEnd(4)} | ${c.miner} | ${c.endpoint} | ${c.slug} | floor=${c.escrow.toFixed(2)} (x${c.offerCount}) | rel=${c.ratio.toFixed(1)}% (${c.settled}/${c.total}) | slots=${c.slots} | in_prog=${c.inProgress} | age=${c.ageMin.toFixed(1)}m | ${c.probe}`);
+        console.log(`  ${c.name.padEnd(20)} | ${c.miner} | ${c.slug.padEnd(20)} | floor=${c.escrow.toFixed(2)} (x${c.offerCount}) | rel=${c.ratio.toFixed(1)}% (${c.settled}/${c.total}) | slots=${c.slots ?? '?'} | in_prog=${c.inProgress ?? '?'} | age=${c.ageMin.toFixed(1)}m | ${c.probe}`);
       }
     }
 
@@ -1662,6 +1732,7 @@ Commands:
     --max-fee-mult <N>       Max fee multiplier ceiling passed to SDK (default: 110)
     --via <offer|auto|force> Channel open mode (default: offer)
     --min-offers <N>         Min simultaneous offers on miner (default: 2)
+    --min-reliability <pct>  Min on-chain settled reliability % (default: 55)
     --max-duration <sec>     Channel max duration in seconds (default: 900)
     --max-tokens <N>         Max completion tokens (default: 1024)
     --skip-proof             Fallback to /health probe instead of /session/info-proof
