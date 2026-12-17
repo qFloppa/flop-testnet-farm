@@ -4,11 +4,11 @@ Automated, retryable, DRY-RUN-by-default operator toolkit for FLOP Testnet infer
 
 ## Key Features & Findings Baked In
 1. **Per-Miner Offer Join:** Queries `mailbox.testnet.flop.network/api/session-offers?miner=<SS58>&limit=10` for ready `flopmesh` miners passing Gates 1–5 (avoiding the default 20-offer page that misses flopmesh miners).
-2. **Fresh Reverse-Offer Proxy + Zero-Cost Fallthrough:** Spins up an ephemeral local HTTP proxy (`--indexer http://127.0.0.1:<port>`) that fetches fresh live offers and reverses order so `flop session run` grabs the newest offer instead of colliding on `offers[0]`. Requires `--min-offers 2` by default and falls through up to 4 candidates only on zero-cost `"No channel was submitted"` misses.
-3. **Live On-Chain Gas Gate (`--max-fee-mult`, default `30x`):** Queries `transactionPayment.nextFeeMultiplier` via `wss://testnet.flop.network` before spending and skips high-gas congestion spikes. Reserves a `0.65 FLOP` gas buffer to prevent `FundsUnavailable`.
-4. **Tightened 10-Gate Filter + 60m Per-Miner Cooldown:** Defaults to the calibrated `1.0–2.0 FLOP` band, requires `slots >= 5`, `in_progress <= 20`, reliability `>= 55%`, `recentPaidSettlementAt <= 30m`, live HTTP probe, `LOCKED < 6.0 FLOP`, `>= 30m` cooldown after a `LOCKED` channel (`>= 3m` after `PAID`), and puts miners hitting `MinerCapacityFullyReserved` or `LOCKED` on a 60m cooldown (`state/miner-cooldown.json`).
-5. **All 4 Known Bugs Guarded:** Never uses `--offline` (BUG 1), waits 3 minutes on `LOCKED` channels and stops without re-opening (BUG 2), uses lockfiles per action (BUG 3), and audits strictly via REST Flopscan/Reader (BUG 4).
-6. **Smart Direct Async Faucet Claim (`claim --smart`):** Signs `flop-faucet-agent/v1|<genesisHash>|<SS58>|<nonce>` directly via `@polkadot/keyring` and POSTs to `/v1/testnet/agent-claims` (`async: true`). Persists pending nonces, `429` cooldowns, and rolling 24h IP grants (`3/day`) in `state/claim-state.json`, and batches spend cleanly for `2x` refills.
+2. **Direct `@flop-labs/sdk` Session + Fresh Reverse-Offer Proxy:** Calls `runDirectSession` directly (bypassing the CLI's hardcoded `50x` fee ceiling via `maxFeeMultiplierRaw`) through an ephemeral local HTTP proxy (`indexerUrl`) that reverses live offers so we grab the newest offer instead of colliding on `offers[0]`. Requires `--min-offers 2` by default and falls through up to 4 candidates only on zero-cost `"No channel was submitted"` misses.
+3. **Live On-Chain Gas Gate (`--max-fee-mult`, default `110x`) + Dynamic Escrow Sizing:** Queries `transactionPayment.nextFeeMultiplier` over HTTPS JSON-RPC (~300ms). Dynamically reserves `~2.1x` open fee as a gas buffer (`0.65 FLOP` floor) and sizes escrow to **half your free balance** (`5–25 FLOP` when gas > `25x`, `1–25 FLOP` otherwise) so flat gas fees stay low relative to escrow and `2x` faucet refills compound.
+4. **Tightened 10-Gate Filter + Cryptographic `info-proof` Probe + 60m Per-Miner Cooldown:** Defaults to the calibrated `1.0–2.0 FLOP` band, requires `slots >= 5`, `in_progress <= 20`, reliability `>= 55%`, `recentPaidSettlementAt <= 30m`, cryptographic sr25519 `/session/info-proof` + `/session/offer` `200` liveness check, `LOCKED < 6.0 FLOP`, `>= 30m` cooldown after a `LOCKED` channel (`>= 3m` after `PAID`), and puts miners hitting `MinerCapacityFullyReserved` or `LOCKED` on a 60m cooldown (`state/miner-cooldown.json`). Sessions default to `--max-duration 900` and `--max-tokens 1024`.
+5. **Automated Escrow Reclaim (`reclaim`):** Sweeps `open`, `pendingAck`, and `settling` channels via `@flop-labs/sdk` and submits `computeChannel.timeout`, `expireForceOpen`, or `finalize` with `NOT_DUE` deadline and fee-vs-escrow guards.
+6. **Smart Direct Async Faucet Claim (`claim --smart`):** Signs `flop-faucet-agent/v1|<genesisHash>|<SS58>|<nonce>` directly via `@polkadot/keyring`, POSTs to `/v1/testnet/agent-claims` (`async: true`), polls `202` receipts via `/status`, rotates nonces on `409 nonce_reused`, handles Cloudflare 1015 / WAF blocks, persists pending nonces/receipts and `429` cooldowns (`nextEligibleAt`) + rolling 24h IP grants (`3/day`) in `state/claim-state.json`.
 
 ## Setup
 
@@ -29,24 +29,30 @@ node flop-farm.cjs spend
 node flop-farm.cjs spend --send
 
 # Optional spend flags:
-#   --min-escrow 1.0 --max-escrow 2.0 --min-offers 2 --min-slots 5
-#   --max-in-progress 20 --max-fee-mult 30 --gas-buffer 0.65
+#   --escrow 5.0 --min-escrow 5.0 --max-escrow 25.0 --min-offers 2 --min-slots 5
+#   --max-in-progress 20 --max-fee-mult 110 --via offer
+#   --max-duration 900 --max-tokens 1024
 
 # 3. Async Faucet Claim — DRY RUN / LIVE / SMART
 node flop-farm.cjs claim --smart
 node flop-farm.cjs claim --send --smart
 
-# 4. Full cycle (spend -> verify PAID -> claim)
+# 4. Escrow Reclaim — DRY RUN / LIVE
+node flop-farm.cjs reclaim
+node flop-farm.cjs reclaim --send
+
+# 5. Full cycle (reclaim -> spend -> verify PAID -> claim)
 node flop-farm.cjs cycle --send
 ```
 
-## Cron Schedule (`crontab -e`)
+## Cron / Systemd Schedule
 
 ```cron
-# FLOP Testnet Farming (single shooter per BUG 3)
-*/10 * * * * /home/ubuntu/flop/cron-run.sh spend --send --quiet
-*/30 * * * * /home/ubuntu/flop/cron-run.sh claim --send --smart --quiet
-0 */6 * * * /home/ubuntu/flop/cron-run.sh audit
+# FLOP Testnet Farming (single shooter per BUG 3 via flock)
+*/5 * * * * /home/ubuntu/flop-testnet-farm/cron-run.sh spend --send --quiet
+*/5 * * * * /home/ubuntu/flop-testnet-farm/cron-run.sh reclaim --send --quiet
+*/15 * * * * /home/ubuntu/flop-testnet-farm/cron-run.sh claim --send --smart --quiet
+0 */6 * * * /home/ubuntu/flop-testnet-farm/cron-run.sh audit
 ```
 
 `cron-run.sh` spawns detached `flock -n` workers (`900s` timeout for `spend`/`audit`, `1500s` for `claim`) and writes daily logs to `logs/`.

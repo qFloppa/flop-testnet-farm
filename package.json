@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@polkadot/keyring": "^14.0.3"
+  }
+}

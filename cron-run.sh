@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Detached cron wrapper for flop-farm.cjs
-# Usage: ./cron-run.sh <spend|claim|audit> [extra args...]
+# Usage: ./cron-run.sh <spend|claim|reclaim|audit> [extra args...]
 # - Uses flock so two workers of the same action never overlap (BUG 3)
-# - Spawns a detached 15-minute bounded worker and exits immediately
-# - Silent stdout (logs written to /home/ubuntu/flop/logs/)
+# - Spawns a detached bounded worker and exits immediately
+# - Silent stdout (logs written to <repo>/logs/)
 
 set -euo pipefail
 
@@ -11,11 +11,11 @@ ACTION="${1:-}"
 shift || true
 
 if [[ -z "$ACTION" ]]; then
-  echo "Usage: $0 <spend|claim|audit> [args...]" >&2
+  echo "Usage: $0 <spend|claim|reclaim|audit> [args...]" >&2
   exit 1
 fi
 
-BASE_DIR="/home/ubuntu/flop"
+BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_DIR="$BASE_DIR/logs"
 STATE_DIR="$BASE_DIR/state"
 mkdir -p "$LOG_DIR" "$STATE_DIR"
@@ -28,19 +28,27 @@ if [[ -f "$BASE_DIR/.env" ]]; then
   set +a
 fi
 
-# Ensure node and flop are in PATH for cron
-export PATH="/home/ubuntu/.local/lib/node-v22.23.2-linux-x64/bin:$PATH"
+# Ensure node and flop (0.12.2 in ~/.local/bin) are in PATH for cron
+export PATH="/home/ubuntu/.local/bin:/usr/local/bin:$PATH"
 
 LOCK_FILE="$STATE_DIR/cron-${ACTION}.lock"
 LOG_FILE="$LOG_DIR/${ACTION}-$(date -u +%Y%m%d).log"
 
-# Give claim 25m (1500s) to clear 503 faucet_busy; keep spend/audit at 15m (900s)
+# Give claim 25m (1500s) for 503 retries, spend 22m (1320s) for 900s sessions, reclaim/audit 15m (900s)
 WORKER_TIMEOUT="900s"
 if [[ "$ACTION" == "claim" ]]; then
   WORKER_TIMEOUT="1500s"
+elif [[ "$ACTION" == "spend" ]]; then
+  WORKER_TIMEOUT="1320s"
 fi
 
-# Spawn detached worker with bounded timeout and exit immediately
+# Run in foreground when invoked by systemd (FOREGROUND=1); otherwise spawn detached worker
+if [[ "${FOREGROUND:-0}" == "1" ]]; then
+  exec flock -n "$LOCK_FILE" timeout "$WORKER_TIMEOUT" \
+    node "$BASE_DIR/flop-farm.cjs" "$ACTION" "$@" \
+    >> "$LOG_FILE" 2>&1 < /dev/null
+fi
+
 nohup flock -n "$LOCK_FILE" timeout "$WORKER_TIMEOUT" \
   node "$BASE_DIR/flop-farm.cjs" "$ACTION" "$@" \
   >> "$LOG_FILE" 2>&1 < /dev/null &
