@@ -98,6 +98,7 @@ const PROXIES_JSON_FILE = path.join(BASE_DIR, 'proxies.json');
 const PROXIES_TXT_FILE = path.join(BASE_DIR, 'proxies.txt');
 const FREE_PROXIES_CACHE_FILE = path.join(STATE_DIR, 'free-proxies.json');
 const PROXIFLY_ALL_JSON_URL = 'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.json';
+const PROXYSCRAPE_TEXT_URL = 'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text';
 const HISTORY_FILE = path.join(STATE_DIR, 'history.jsonl');
 const LOCK_FILE = path.join(STATE_DIR, 'flop-farm.lock');
 const TESTNET_RPC = 'wss://testnet.flop.network';
@@ -178,7 +179,20 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function fetchJson(url, { timeoutMs = 15000, retries = 3 } = {}) {
+async function mapWithConcurrency(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIdx < items.length) {
+      const i = nextIdx++;
+      results[i] = await fn(items[i], i);
+    }
+  }));
+  return results;
+}
+
+async function fetchJson(url, { timeoutMs = 15000, retries = 4 } = {}) {
   let lastErr;
   for (let i = 0; i < retries; i++) {
     try {
@@ -190,7 +204,11 @@ async function fetchJson(url, { timeoutMs = 15000, retries = 3 } = {}) {
         const err = new Error(`HTTP ${resp.status} for ${url}`);
         err.status = resp.status;
         if ([429, 502, 503, 504].includes(resp.status) && i < retries - 1) {
-          await sleep(1500 * (i + 1));
+          const retryAfter = Number(resp.headers.get('retry-after'));
+          const baseMs = Number.isFinite(retryAfter) && retryAfter > 0
+            ? Math.min(retryAfter * 1000, 10000)
+            : 1500 * (i + 1);
+          await sleep(baseMs + Math.floor(Math.random() * 600));
           continue;
         }
         throw err;
@@ -199,7 +217,7 @@ async function fetchJson(url, { timeoutMs = 15000, retries = 3 } = {}) {
     } catch (err) {
       lastErr = err;
       if (i < retries - 1) {
-        await sleep(1200 * (i + 1));
+        await sleep(1200 * (i + 1) + Math.floor(Math.random() * 500));
         continue;
       }
     }
@@ -604,6 +622,37 @@ function resolveWalletProxies(walletPaths, args = {}) {
         byAddr.set(e.address, privateByKey.get(ovKey));
       }
     }
+
+    // Deduplicate private proxy collisions (e.g. when a failover override lands on a newly added wallet's positional slot)
+    const assignedKeys = new Set();
+    const privateList = [...poolSet];
+    const pickUnusedPrivate = () => {
+      const unused = privateList
+        .filter((p) => !assignedKeys.has(proxyBucketKey(p)))
+        .sort((a, b) => {
+          const ka = proxyBucketKey(a);
+          const kb = proxyBucketKey(b);
+          const coolA = getProxyCooldownUntil(claimState, ka) > nowMs ? 1 : 0;
+          const coolB = getProxyCooldownUntil(claimState, kb) > nowMs ? 1 : 0;
+          if (coolA !== coolB) return coolA - coolB;
+          return getProxyIpGrants(claimState, ka, nowMs).length - getProxyIpGrants(claimState, kb, nowMs).length;
+        });
+      return unused[0] || null;
+    };
+    for (const e of entries) {
+      const cur = byAddr.get(e.address);
+      if (!cur) continue;
+      const k = proxyBucketKey(cur);
+      if (assignedKeys.has(k)) {
+        const replacement = pickUnusedPrivate();
+        if (replacement) {
+          byAddr.set(e.address, replacement);
+          assignedKeys.add(proxyBucketKey(replacement));
+          continue;
+        }
+      }
+      assignedKeys.add(k);
+    }
   }
 
   // 5. Highest priority: CLI flags --proxies and --proxy
@@ -655,22 +704,79 @@ async function testProxyAgainstFaucet(proxyUrl, timeoutSec = 5) {
   });
 }
 
-async function refreshFreeProxies({ sampleSize = 180, targetWorking = 15, concurrency = 40, quiet = false } = {}) {
-  const all = await fetchJson(PROXIFLY_ALL_JSON_URL, { timeoutMs: 20000, retries: 2 });
-  if (!Array.isArray(all) || !all.length) throw new Error('proxifly list was empty');
+async function fetchProxyScrapeList(timeoutMs = 15000) {
+  const resp = await NATIVE_FETCH(PROXYSCRAPE_TEXT_URL, {
+    headers: { 'User-Agent': UA },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} for proxyscrape`);
+  const text = await resp.text();
+  const out = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    const m = /^(http|https|socks4a?|socks5h?):\/\/(\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/i.exec(line);
+    if (!m) continue;
+    const protoRaw = m[1].toLowerCase();
+    const ip = m[2];
+    const port = m[3];
+    const protocol = protoRaw.startsWith('socks5') ? 'socks5' : protoRaw.startsWith('socks4') ? 'socks4' : 'http';
+    const url = protocol === 'socks5' ? `socks5h://${ip}:${port}` : `${protocol}://${ip}:${port}`;
+    out.push({ url, protocol, ip, country: null, source: 'proxyscrape' });
+  }
+  return out;
+}
 
-  // Prefer unique /16 subnets across socks5, socks4, http so we maximize distinct faucet IP ranges
-  const shuffled = all.slice().sort(() => Math.random() - 0.5);
+async function refreshFreeProxies({ sampleSize = 200, targetWorking = 20, concurrency = 40, quiet = false } = {}) {
+  const [proxiflyRes, proxyscrapeRes] = await Promise.allSettled([
+    fetchJson(PROXIFLY_ALL_JSON_URL, { timeoutMs: 20000, retries: 2 }),
+    fetchProxyScrapeList(15000),
+  ]);
+
+  const proxiflyList = [];
+  const proxyscrapeList = [];
+  const sourceCounts = { proxifly: 0, proxyscrape: 0 };
+
+  if (proxiflyRes.status === 'fulfilled' && Array.isArray(proxiflyRes.value)) {
+    for (const x of proxiflyRes.value) {
+      if (!['http', 'socks5', 'socks4'].includes(x.protocol)) continue;
+      const ip = String(x.ip || '');
+      if (!ip) continue;
+      const url = x.protocol === 'socks5' ? String(x.proxy).replace(/^socks5:/i, 'socks5h:') : String(x.proxy);
+      proxiflyList.push({ url, protocol: x.protocol, ip, country: x.geolocation?.country || null, source: 'proxifly' });
+      sourceCounts.proxifly++;
+    }
+  }
+  if (proxyscrapeRes.status === 'fulfilled' && Array.isArray(proxyscrapeRes.value)) {
+    for (const x of proxyscrapeRes.value) {
+      proxyscrapeList.push(x);
+      sourceCounts.proxyscrape++;
+    }
+  }
+  if (!proxiflyList.length && !proxyscrapeList.length) {
+    throw new Error('Both proxifly and proxyscrape free proxy lists failed or returned empty');
+  }
+
+  // Shuffle each provider independently and interleave 50/50 so proxyscrape & proxifly get equal coverage
+  proxiflyList.sort(() => Math.random() - 0.5);
+  proxyscrapeList.sort(() => Math.random() - 0.5);
+  const interleaved = [];
+  const maxLen = Math.max(proxiflyList.length, proxyscrapeList.length);
+  for (let i = 0; i < maxLen; i++) {
+    if (i < proxyscrapeList.length) interleaved.push(proxyscrapeList[i]);
+    if (i < proxiflyList.length) interleaved.push(proxiflyList[i]);
+  }
+
+  // Prefer unique /16 subnets across both providers (socks5, socks4, http) to maximize distinct faucet IP ranges
+  const seenUrl = new Set();
   const seenSub = new Set();
   const candidates = [];
-  for (const x of shuffled) {
-    if (!['http', 'socks5', 'socks4'].includes(x.protocol)) continue;
-    const ip = String(x.ip || '');
-    const sub = ip.split('.').slice(0, 2).join('.');
+  for (const x of interleaved) {
+    if (seenUrl.has(x.url)) continue;
+    const sub = x.ip.split('.').slice(0, 2).join('.');
     if (!sub || seenSub.has(sub)) continue;
+    seenUrl.add(x.url);
     seenSub.add(sub);
-    const url = x.protocol === 'socks5' ? String(x.proxy).replace(/^socks5:/i, 'socks5h:') : String(x.proxy);
-    candidates.push({ url, protocol: x.protocol, ip, country: x.geolocation?.country || null });
+    candidates.push(x);
     if (candidates.length >= sampleSize) break;
   }
 
@@ -685,7 +791,8 @@ async function refreshFreeProxies({ sampleSize = 180, targetWorking = 15, concur
   }
   working.sort((a, b) => a.ms - b.ms);
   const payload = {
-    source: PROXIFLY_ALL_JSON_URL,
+    sources: [PROXIFLY_ALL_JSON_URL, PROXYSCRAPE_TEXT_URL],
+    sourceCounts,
     updatedAt: new Date().toISOString(),
     tested: candidates.length,
     workingCount: working.length,
@@ -693,15 +800,15 @@ async function refreshFreeProxies({ sampleSize = 180, targetWorking = 15, concur
   };
   writeJsonAtomic(FREE_PROXIES_CACHE_FILE, payload);
   if (!quiet) {
-    console.log(`Free proxy refresh (proxifly): tested ${candidates.length} unique /16 subnets -> ${payload.proxies.length} working against faucet.`);
+    console.log(`Free proxy refresh (proxifly=${sourceCounts.proxifly}, proxyscrape=${sourceCounts.proxyscrape}): tested ${candidates.length} unique /16 subnets -> ${payload.proxies.length} working against faucet.`);
     for (const p of payload.proxies) {
-      console.log(`  OK: ${p.url.padEnd(34)} ${String(p.ms).padStart(4)}ms  ${p.country || '?'}`);
+      console.log(`  OK: ${p.url.padEnd(34)} ${String(p.ms).padStart(4)}ms  ${(p.source || '?').padEnd(11)} ${p.country || '?'}`);
     }
   }
   return payload;
 }
 
-function pickSpareProxy({ address, proxyMap, allState, ipGrantsPerDay = 3, nowMs = Date.now(), excludeKeys = new Set() }) {
+function pickSpareProxy({ address, proxyMap, allState, ipGrantsPerDay = 3, nowMs = Date.now(), excludeKeys = new Set(), preferUnusedPrivateOnly = false }) {
   const privatePool = Array.isArray(proxyMap?._pool) ? proxyMap._pool : [];
   const freePool = Array.isArray(proxyMap?._freePool) ? proxyMap._freePool : [];
   if (!privatePool.length && !freePool.length) return null;
@@ -711,21 +818,32 @@ function pickSpareProxy({ address, proxyMap, allState, ipGrantsPerDay = 3, nowMs
     if (addr !== address && p) usedByOthers.add(proxyBucketKey(p));
   }
 
+  const grantCount = (p) => getProxyIpGrants(allState, proxyBucketKey(p), nowMs).length;
   const isHealthy = (p) => {
     const k = proxyBucketKey(p);
     if (excludeKeys.has(k)) return false;
     if (getProxyCooldownUntil(allState, k) > nowMs) return false;
-    if (getProxyIpGrants(allState, k, nowMs).length >= ipGrantsPerDay) return false;
+    if (grantCount(p) >= ipGrantsPerDay) return false;
     return true;
   };
+  const sortByFewestGrants = (list) => list.slice().sort((a, b) => grantCount(a) - grantCount(b));
 
-  // Tier 1: unassigned private proxies from proxies.txt (fast, reliable)
-  const privateSpare = privatePool.find((p) => !usedByOthers.has(proxyBucketKey(p)) && isHealthy(p));
-  if (privateSpare) return privateSpare;
+  // Tier 1a: unassigned private proxies from proxies.txt (fewest 24h grants first)
+  const unassignedPrivate = sortByFewestGrants(privatePool.filter((p) => !usedByOthers.has(proxyBucketKey(p)) && isHealthy(p)));
+  if (unassignedPrivate.length) return unassignedPrivate[0];
+  if (preferUnusedPrivateOnly) return null;
 
-  // Tier 2: verified free proxies from proxifly cache (for faucet failover when private proxies are saturated)
-  const freeSpare = freePool.find((p) => !usedByOthers.has(proxyBucketKey(p)) && isHealthy(p));
-  if (freeSpare) return freeSpare;
+  // Tier 1b: any other healthy private proxy (e.g. owned by a capped/idle wallet) so all private IP slots are fully utilized
+  const sharedPrivate = sortByFewestGrants(privatePool.filter((p) => isHealthy(p)));
+  if (sharedPrivate.length) return sharedPrivate[0];
+
+  // Tier 2a: unassigned verified free proxies from proxifly + proxyscrape cache
+  const unassignedFree = sortByFewestGrants(freePool.filter((p) => !usedByOthers.has(proxyBucketKey(p)) && isHealthy(p)));
+  if (unassignedFree.length) return unassignedFree[0];
+
+  // Tier 2b: any healthy verified free proxy
+  const anyFree = sortByFewestGrants(freePool.filter((p) => isHealthy(p)));
+  if (anyFree.length) return anyFree[0];
 
   return null;
 }
@@ -1136,15 +1254,15 @@ function findEarliestNextRoom(entries) {
   return best;
 }
 
-async function selectActiveWallet(walletPaths, { limits = null, rotation = null } = {}) {
+async function selectActiveWallet(walletPaths, { limits = null, rotation = null, includeSecondary = false } = {}) {
   const lim = limits || await fetchJson(`${FAUCET_BASE}/limits`, { timeoutMs: 10000, retries: 2 }).catch(() => null);
   const walletCap24h = Number(lim?.faucet?.agent?.rolling24HourCapFlop ?? 100);
   const faucetSigner = lim?.faucet?.signer || null;
   const rot = rotation || readRotationState();
 
-  // Check primary wallet first: always use primary when it has faucet room
+  // Check primary wallet first: always prioritize primary when it has faucet room
   const primaryInfo = await checkWalletFaucetRoom(walletPaths[0], { walletCap24h, faucetSigner });
-  if (!primaryInfo.capped || walletPaths.length === 1) {
+  if ((!primaryInfo.capped && !includeSecondary) || walletPaths.length === 1) {
     return {
       limits: lim,
       walletCap24h,
@@ -1159,20 +1277,22 @@ async function selectActiveWallet(walletPaths, { limits = null, rotation = null 
     };
   }
 
-  // Primary wallet is capped (100/100): check secondary wallets in round-robin order starting from activeAddress
+  // Check secondary wallets in round-robin order starting from activeAddress (throttled to avoid reader 429/503)
   const secondaryPaths = walletPaths.slice(1);
   const rrPaths = getRoundRobinSecondaryOrder(secondaryPaths, rot.activeAddress);
-  const secondaryChecked = await Promise.all(
-    rrPaths.map((kp) => checkWalletFaucetRoom(kp, { walletCap24h, faucetSigner }))
+  const secondaryChecked = await mapWithConcurrency(
+    rrPaths,
+    2,
+    (kp) => checkWalletFaucetRoom(kp, { walletCap24h, faucetSigner })
   );
   const checked = [primaryInfo, ...secondaryChecked];
-  const active = secondaryChecked.find((w) => !w.capped) || null;
-  const skipped = [primaryInfo, ...secondaryChecked.filter((w) => w.capped)];
+  const active = !primaryInfo.capped ? primaryInfo : (secondaryChecked.find((w) => !w.capped) || null);
+  const skipped = checked.filter((w) => w.capped);
 
   return {
     limits: lim,
     walletCap24h,
-    isPrimary: false,
+    isPrimary: !primaryInfo.capped,
     active,
     primary: primaryInfo,
     secondaryOrdered: secondaryChecked,
@@ -1549,8 +1669,10 @@ async function cmdAudit(args) {
     return res.out;
   }
 
-  const results = await Promise.all(
-    walletPaths.map((kp) => {
+  const results = await mapWithConcurrency(
+    walletPaths,
+    2,
+    (kp) => {
       const address = loadWalletAddress(kp);
       return buildWalletAudit({
         keystorePath: kp,
@@ -1565,7 +1687,7 @@ async function cmdAudit(args) {
         cooldowns,
         timestamp,
       });
-    })
+    }
   );
 
   // Determine active wallet using primary-first + round-robin secondary state
@@ -2040,6 +2162,9 @@ async function cmdSpend(args) {
   const skipProof = Boolean(args['skip-proof']);
   const maxTry = Number(args['max-candidates'] ?? 4);
   const ignoreCooldown = Boolean(args['ignore-cooldown']);
+  const parallelLimit = (explicitSingle || proxyScope === 'all')
+    ? 1
+    : Math.max(1, Math.min(walletPaths.length, Number(args.parallel ?? 3)));
 
   const release = send ? acquireLock('spend') : () => {};
 
@@ -2052,15 +2177,17 @@ async function cmdSpend(args) {
       return { ok: false, blocked: 'high_gas', feeMult, msg };
     }
 
-    // Hard gas reserve: keep at least max(2.0 FLOP, 2.2x open fee) free for future txn/reclaim fees
+    // Hard gas reserve: keep at least max(2.0 FLOP, 2.1x open fee) free so 1.0x open + 1.1x reclaim fee are always covered
     const estOpenFee = feeMult !== null ? BASE_OPEN_FEE_FLOP * feeMult : 1.21;
     const gasBuffer = args['gas-buffer'] !== undefined
       ? Number(args['gas-buffer'])
-      : Number(Math.max(2.0, estOpenFee * 2.2).toFixed(2));
+      : Number(Math.max(2.0, estOpenFee * 2.1).toFixed(2));
     const highGas = feeMult !== null && feeMult > 25.0;
     const explicitEscrow = args.escrow !== undefined ? Number(args.escrow) : null;
-    // High-gas min escrow floor: 3.0 FLOP (>25x gas still nets +1.2..2.5 FLOP per 2x faucet refill) so 6–8 FLOP wallets don't stall at 100x gas
-    const minEscrow = args['min-escrow'] !== undefined ? Number(args['min-escrow']) : (highGas ? 3.0 : 1.0);
+    // High-gas sizing: prefer >= 3.0 FLOP when affordable, but allow down to 2.1 FLOP so 4.9–5.5 FLOP starter wallets
+    // can bootstrap at ~100x gas (2.46 FLOP escrow -> ~4 FLOP 2x refill -> net positive while keeping >= 1.3 FLOP reclaim reserve)
+    const preferredMinEscrow = args['min-escrow'] !== undefined ? Number(args['min-escrow']) : (highGas ? 3.0 : 1.0);
+    const minEscrow = args['min-escrow'] !== undefined ? Number(args['min-escrow']) : (highGas ? 2.1 : 1.0);
     const maxEscrow = args['max-escrow'] !== undefined ? Number(args['max-escrow']) : 25.0;
 
     const computeSizing = (state) => {
@@ -2072,22 +2199,34 @@ async function cmdSpend(args) {
         targetEscrow = Math.min(maxAffordable, maxEscrow);
       } else {
         const halfBal = state.balanceFlop / 2;
-        targetEscrow = Math.min(maxAffordable, Math.min(maxEscrow, Math.max(minEscrow, halfBal)));
+        targetEscrow = Math.min(maxAffordable, Math.min(maxEscrow, Math.max(preferredMinEscrow, halfBal)));
       }
       targetEscrow = Number(targetEscrow.toFixed(2));
       return { maxAffordable, targetEscrow };
     };
 
-    let keystorePath = walletPaths[0];
-    let address = loadWalletAddress(keystorePath);
-    let isPrimary = true;
-    let state = null;
-    let maxAffordable = 0;
-    let targetEscrow = 0;
+    const primaryAddress = loadWalletAddress(walletPaths[0]);
+    const secondaryPaths = walletPaths.slice(1);
+    let selectedEvals = [];
     let rotationNote = '';
+    let hasAnyAwaitingClaim = false;
 
-    if (!explicitSingle) {
-      const sel = await selectActiveWallet(walletPaths);
+    if (explicitSingle) {
+      const kp = walletPaths[0];
+      const addr = loadWalletAddress(kp);
+      const st = await fetchAccountState(addr);
+      const sizing = computeSizing(st);
+      selectedEvals = [{
+        cand: { keystorePath: kp, label: walletLabel(kp), address: addr, onChainGrants: null },
+        state: st,
+        ...sizing,
+        g10: isGate10Pass(st, ignoreCooldown),
+        balOk: sizing.targetEscrow >= minEscrow,
+        awaitingClaim: false,
+        isPrimary: true,
+      }];
+    } else {
+      const sel = await selectActiveWallet(walletPaths, { includeSecondary: true });
       if (sel.allCapped) {
         const earliest = findEarliestNextRoom(sel.checked);
         const nextDesc = earliest?.onChainGrants?.nextRoomAt
@@ -2098,117 +2237,88 @@ async function cmdSpend(args) {
         return { ok: false, blocked: 'all_wallets_24h_cap', nextRoomAt: earliest?.onChainGrants?.nextRoomAt || null, msg };
       }
 
-      isPrimary = sel.isPrimary;
-      if (isPrimary) {
-        keystorePath = sel.primary.keystorePath;
-        address = sel.primary.address;
-      } else {
-        // Primary wallet is capped (100/100): round-robin across non-capped secondary wallets
-        let rrCandidates = sel.secondaryOrdered.filter((w) => !w.capped);
-        const rot = sel.rotation || {};
-        const claimState = readJsonSafe(CLAIM_STATE_FILE, {});
-        const ipGrantsPerDay = sel.limits?.faucet?.perClient?.ipGrantsPerDay ?? 3;
-        const nowMs = Date.now();
-        const primaryDesc = `${sel.primary.label}=${sel.primary.onChainGrants.total24hFlop}/${sel.walletCap24h}${sel.primary.onChainGrants.nextRoomAt ? ` (+${sel.primary.onChainGrants.nextRoomFlop} @ ${sel.primary.onChainGrants.nextRoomAt})` : ''}`;
+      const claimState = readJsonSafe(CLAIM_STATE_FILE, {});
+      const nowMs = Date.now();
+      const orderedCandidates = [
+        ...(!sel.primary.capped ? [{ ...sel.primary, isPrimary: true }] : []),
+        ...sel.secondaryOrdered.filter((w) => !w.capped).map((w) => ({ ...w, isPrimary: false })),
+      ];
 
-        // If the current active secondary wallet just completed a PAID spend, wait for its faucet claim before switching
-        const cur = rrCandidates[0];
-        if (cur && rot.activeAddress === cur.address && rot.stage === 'claim') {
-          const curState = await fetchAccountState(cur.address);
-          const curClaimSt = claimState[cur.address] || {};
-          const localLastMs = curClaimSt.lastSuccessAt ? Date.parse(curClaimSt.lastSuccessAt) : 0;
-          const chainLastMs = cur.onChainGrants?.lastGrantAt ? Date.parse(cur.onChainGrants.lastGrantAt) : 0;
-          const effMs = Math.max(localLastMs, chainLastMs);
-          const effIso = effMs > 0 ? new Date(effMs).toISOString() : null;
-          const unclaimed = computeUnclaimedSpend(curState.channels, effIso);
-          const curProxyUrl = proxyMap.get(cur.address) || null;
-          const curDirectIp = curProxyUrl ? null : await detectDirectExitIp().catch(() => null);
-          const curProxyKey = proxyBucketKey(curProxyUrl, curDirectIp);
-          const curIpGrants = getProxyIpGrants(claimState, curProxyKey, nowMs);
-          const curProxyCool = getProxyCooldownUntil(claimState, curProxyKey) > nowMs;
-          const curWalletCool = curClaimSt.rateLimitedUntil && nowMs < curClaimSt.rateLimitedUntil;
-          const globalCool = claimState._globalCooldownUntil && nowMs < claimState._globalCooldownUntil;
-          const canClaimNow = !curWalletCool && !curProxyCool && !globalCool && curIpGrants.length < ipGrantsPerDay;
+      const evals = await mapWithConcurrency(orderedCandidates, 2, async (cand) => {
+        const st = await fetchAccountState(cand.address);
+        const sizing = computeSizing(st);
+        const g10 = isGate10Pass(st, ignoreCooldown);
+        const balOk = sizing.targetEscrow >= minEscrow;
+        const wClaimSt = claimState[cand.address] || {};
+        const localLastMs = wClaimSt.lastSuccessAt ? Date.parse(wClaimSt.lastSuccessAt) : 0;
+        const chainLastMs = cand.onChainGrants?.lastGrantAt ? Date.parse(cand.onChainGrants.lastGrantAt) : 0;
+        const effMs = Math.max(localLastMs, chainLastMs);
+        const effIso = effMs > 0 ? new Date(effMs).toISOString() : null;
+        const unclaimed = computeUnclaimedSpend(st.channels, effIso);
+        const wCool = wClaimSt.rateLimitedUntil && nowMs < wClaimSt.rateLimitedUntil;
+        const globalCool = claimState._globalCooldownUntil && nowMs < claimState._globalCooldownUntil;
+        const awaitingClaim = unclaimed.minerPaidFlop >= 0.425 && !wCool && !globalCool;
+        if (awaitingClaim) hasAnyAwaitingClaim = true;
+        return { cand, state: st, ...sizing, g10, balOk, awaitingClaim, unclaimed, isPrimary: cand.isPrimary };
+      });
 
-          if (unclaimed.minerPaidFlop >= 0.425 && canClaimNow) {
-            const nextLabel = rrCandidates.length > 1 ? rrCandidates[1].label : cur.label;
-            const msg = `Rotation: ${cur.label} completed PAID spend (${unclaimed.grossFlop.toFixed(2)} FLOP unclaimed) and is awaiting faucet claim before switching to ${nextLabel}.`;
-            if (!quiet || !send) console.log(msg);
-            return { ok: false, blocked: 'awaiting_claim', wallet: cur.label, address: cur.address, msg };
-          }
-          // Already claimed on-chain OR cannot claim right now -> rotate to next secondary wallet
-          if (rrCandidates.length > 1) {
-            rrCandidates = [...rrCandidates.slice(1), rrCandidates[0]];
-            if (send) {
-              writeRotationState({ activeAddress: rrCandidates[0].address, activeLabel: rrCandidates[0].label, stage: 'spend' });
-            }
-          }
-        }
+      const readyToSpend = evals.filter((ev) => ev.g10 && ev.balOk && !ev.awaitingClaim);
+      const skippedReasons = evals
+        .filter((ev) => !(ev.g10 && ev.balOk && !ev.awaitingClaim))
+        .map((ev) => `${ev.cand.label}(${ev.awaitingClaim ? 'awaiting_claim' : (!ev.g10 ? 'gate10' : 'low_bal')})`);
 
-        // Pick first round-robin secondary wallet that passes Gate 10 + balance; otherwise report the primary active one
-        let chosenEval = null;
-        let firstEval = null;
-        const skippedReasons = [];
-        for (let i = 0; i < rrCandidates.length; i++) {
-          const cand = rrCandidates[i];
-          const st = await fetchAccountState(cand.address);
-          const sizing = computeSizing(st);
-          const g10 = isGate10Pass(st, ignoreCooldown);
-          const balOk = sizing.targetEscrow >= minEscrow;
-          const ev = { cand, state: st, ...sizing, g10, balOk };
-          if (!firstEval) firstEval = ev;
-          if (g10 && balOk) {
-            chosenEval = ev;
-            break;
-          }
-          skippedReasons.push(`${cand.label}(${!g10 ? 'gate10' : 'low_bal'})`);
-        }
-
-        const picked = chosenEval || firstEval;
-        keystorePath = picked.cand.keystorePath;
-        address = picked.cand.address;
-        state = picked.state;
-        maxAffordable = picked.maxAffordable;
-        targetEscrow = picked.targetEscrow;
-
-        const activeCap = picked.cand.onChainGrants
-          ? `${picked.cand.onChainGrants.total24hFlop}/${sel.walletCap24h}`
-          : 'N/A';
-        const fallbackNote = skippedReasons.length ? ` (skipped ${skippedReasons.join(', ')})` : '';
-        rotationNote = `Rotation: active=${picked.cand.label} (wallet24h=${activeCap}, proxy=${redactProxyUrl(proxyMap.get(address) || null)})${fallbackNote} while primary ${primaryDesc} is capped.`;
+      if (readyToSpend.length > 0) {
+        selectedEvals = readyToSpend.slice(0, parallelLimit);
+        const pickedDesc = selectedEvals.map((ev) => {
+          const cap = ev.cand.onChainGrants ? `${ev.cand.onChainGrants.total24hFlop}/${sel.walletCap24h}` : 'N/A';
+          return `${ev.cand.label}(${ev.state.balanceFlop.toFixed(2)}F->${ev.targetEscrow.toFixed(2)}F,24h=${cap})`;
+        }).join(', ');
+        const skipDesc = skippedReasons.length ? ` | skipped: ${skippedReasons.join(', ')}` : '';
+        const primaryDesc = sel.primary.capped
+          ? ` | primary ${sel.primary.label} capped (${sel.primary.onChainGrants?.total24hFlop}/${sel.walletCap24h})`
+          : '';
+        rotationNote = `Rotation [parallel=${selectedEvals.length}/${parallelLimit}]: selected ${pickedDesc}${skipDesc}${primaryDesc}`;
         if (!quiet || !send) console.log(rotationNote);
-
-        if (send && chosenEval && rot.activeAddress !== address) {
-          writeRotationState({ activeAddress: address, activeLabel: picked.cand.label, stage: 'spend' });
+      } else {
+        // Trigger claim if any wallet is waiting on a refill, and report why nothing could spend
+        if (hasAnyAwaitingClaim && send && !args['no-auto-claim']) {
+          const cronScript = path.join(BASE_DIR, 'cron-run.sh');
+          if (fs.existsSync(cronScript)) {
+            try {
+              const trigger = spawn(cronScript, ['claim', '--send', '--smart', '--quiet'], { detached: true, stdio: 'ignore' });
+              trigger.unref();
+              console.log('[HURRY] Triggered faucet claim for wallets awaiting refill.');
+            } catch {}
+          }
         }
+        const awaiting = evals.find((ev) => ev.awaitingClaim);
+        if (awaiting) {
+          const msg = `Rotation: all eligible wallets are awaiting faucet claim or blocked (${skippedReasons.join(', ')}).`;
+          if (!quiet || !send) console.log(msg);
+          return { ok: false, blocked: 'awaiting_claim', wallet: awaiting.cand.label, address: awaiting.cand.address, msg };
+        }
+        selectedEvals = [evals[0]];
       }
     }
 
-    const label = walletLabel(keystorePath);
-    const walletProxyUrl = proxyMap.get(address) || null;
-    if (!state) {
-      state = await fetchAccountState(address);
-      ({ maxAffordable, targetEscrow } = computeSizing(state));
-    }
-
-    // Gate 10 check: locked < 6.0 FLOP, >= 30m after a LOCKED channel, >= 3m after a PAID channel
-    if (!isGate10Pass(state, ignoreCooldown)) {
-      const msg = `Gate 10 BLOCKED (${label}): locked=${state.lockedEscrowFlop.toFixed(2)} FLOP (<6.0), newestLocked=${state.newestLockedAgeMin?.toFixed(1) ?? 'N/A'}m (>=30m), newest=${state.newestChannelAgeMin?.toFixed(1) ?? 'N/A'}m (>=3m). Doing nothing.`;
+    // Single-wallet gate/balance failure reporting
+    const firstEv = selectedEvals[0];
+    if (!firstEv.g10) {
+      const msg = `Gate 10 BLOCKED (${firstEv.cand.label}): locked=${firstEv.state.lockedEscrowFlop.toFixed(2)} FLOP (<6.0), newestLocked=${firstEv.state.newestLockedAgeMin?.toFixed(1) ?? 'N/A'}m (>=30m), newest=${firstEv.state.newestChannelAgeMin?.toFixed(1) ?? 'N/A'}m (>=3m). Doing nothing.`;
       if (!quiet) console.log(msg);
-      return { ok: false, blocked: 'gate10', wallet: label, address, msg };
+      return { ok: false, blocked: 'gate10', wallet: firstEv.cand.label, address: firstEv.cand.address, msg };
     }
-
-    if (targetEscrow < minEscrow) {
-      const msg = `Insufficient balance on ${label} (${state.balanceFlop.toFixed(4)} FLOP) for target escrow >= ${minEscrow} FLOP + ${gasBuffer} FLOP gas buffer (feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x).`;
+    if (!firstEv.balOk) {
+      const msg = `Insufficient balance on ${firstEv.cand.label} (${firstEv.state.balanceFlop.toFixed(4)} FLOP) for target escrow >= ${minEscrow} FLOP + ${gasBuffer} FLOP gas buffer (feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x).`;
       if (!quiet) console.log(msg);
-      return { ok: false, blocked: 'balance', wallet: label, address, msg };
+      return { ok: false, blocked: 'balance', wallet: firstEv.cand.label, address: firstEv.cand.address, msg };
     }
 
-    // Discover miners across all public directories whose offer floor <= targetEscrow (lower floor is fine; we lock targetEscrow)
-    const offerMinFloor = 0;
+    // Discover miners ONCE across all public directories using the largest targetEscrow among selected wallets
+    const maxBatchEscrow = Math.max(...selectedEvals.map((ev) => ev.targetEscrow));
     const disc = await discoverCandidates({
-      minEscrow: offerMinFloor,
-      maxEscrow: targetEscrow,
+      minEscrow: 0,
+      maxEscrow: maxBatchEscrow,
       minOffers,
       minSlots,
       maxInProgress,
@@ -2218,9 +2328,15 @@ async function cmdSpend(args) {
 
     if (!quiet || !send) {
       const dirSummary = Object.entries(disc.dirCounts).map(([k, v]) => `${k}=${v}`).join(' ');
-      console.log(`Wallet: ${address} (${label}, proxy=${redactProxyUrl(walletProxyUrl)}${walletProxyUrl ? `/${proxyScope}` : ''}) | Balance: ${state.balanceFlop.toFixed(6)} FLOP | Locked: ${state.lockedEscrowFlop.toFixed(2)} FLOP | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x)`);
-      console.log(`Sizing: targetEscrow=${targetEscrow.toFixed(2)} FLOP | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minRel=${minReliability}%`);
-      console.log(`Discovery: ${disc.totalDiscovered} unique (${dirSummary}) -> ${disc.passedPre} passed G1-5 -> ${disc.candidates.length} passed ALL 10 GATES (offer floor <= ${targetEscrow.toFixed(2)} FLOP)`);
+      if (selectedEvals.length === 1) {
+        const ev = selectedEvals[0];
+        const wp = proxyMap.get(ev.cand.address) || null;
+        console.log(`Wallet: ${ev.cand.address} (${ev.cand.label}, proxy=${redactProxyUrl(wp)}${wp ? `/${proxyScope}` : ''}) | Balance: ${ev.state.balanceFlop.toFixed(6)} FLOP | Locked: ${ev.state.lockedEscrowFlop.toFixed(2)} FLOP | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x)`);
+        console.log(`Sizing: targetEscrow=${ev.targetEscrow.toFixed(2)} FLOP | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minRel=${minReliability}%`);
+      } else {
+        console.log(`Batch: ${selectedEvals.length} wallets | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x) | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens}`);
+      }
+      console.log(`Discovery: ${disc.totalDiscovered} unique (${dirSummary}) -> ${disc.passedPre} passed G1-5 -> ${disc.candidates.length} passed ALL 10 GATES (offer floor <= ${maxBatchEscrow.toFixed(2)} FLOP)`);
       for (const c of disc.candidates.slice(0, 10)) {
         console.log(`  ${c.name.padEnd(20)} | ${c.miner} | ${c.slug.padEnd(20)} | floor=${c.escrow.toFixed(2)} (x${c.offerCount}) | rel=${c.ratio.toFixed(1)}% (${c.settled}/${c.total}) | slots=${c.slots ?? '?'} | in_prog=${c.inProgress ?? '?'} | age=${c.ageMin.toFixed(1)}m | ${c.probe}`);
       }
@@ -2228,15 +2344,44 @@ async function cmdSpend(args) {
 
     if (!disc.candidates.length) {
       if (!quiet) console.log('No candidates passed all 10 gates. Silence is correct.');
-      return { ok: false, blocked: 'no_candidates', wallet: label, address };
+      return { ok: false, blocked: 'no_candidates', wallet: firstEv.cand.label, address: firstEv.cand.address };
     }
 
-    const shortlist = disc.candidates.slice(0, maxTry);
+    // Assign distinct primary miners to each wallet in the parallel batch so concurrent wallets NEVER race the same miner
+    const claimedPrimaryMiners = new Set();
+    const walletPlans = [];
+    for (const ev of selectedEvals) {
+      const affordable = disc.candidates.filter((c) => c.escrow <= ev.targetEscrow);
+      const distinctFirst = affordable.filter((c) => !claimedPrimaryMiners.has(c.miner));
+      if (!distinctFirst.length) continue;
+      const shortlist = distinctFirst.slice(0, maxTry);
+      claimedPrimaryMiners.add(shortlist[0].miner);
+      walletPlans.push({ ev, shortlist });
+    }
+
+    if (!walletPlans.length) {
+      if (!quiet) console.log('No candidates matched wallet escrow floors. Silence is correct.');
+      return { ok: false, blocked: 'no_candidates', wallet: firstEv.cand.label, address: firstEv.cand.address };
+    }
+
     if (!send) {
-      const chosen = shortlist[0];
-      const maxFlop = Number(Math.max(targetEscrow, chosen.escrow + 0.05).toFixed(2));
-      console.log(`\n[DRY RUN] Wallet ${label} (${address}, proxy=${redactProxyUrl(walletProxyUrl)}): would run SDK direct session on up to ${shortlist.length} candidate(s) starting with ${chosen.name} (${chosen.miner}) escrow=${maxFlop} FLOP --via ${via} --max-fee-mult ${maxFeeMult} (fresh reverse-offer proxy; falls through on zero-cost 'No channel was submitted'). Pass --send to execute.`);
-      return { ok: true, dryRun: true, wallet: label, keystorePath, address, proxy: redactProxyUrl(walletProxyUrl), chosen, maxFlop };
+      for (const { ev, shortlist } of walletPlans) {
+        const chosen = shortlist[0];
+        const wp = proxyMap.get(ev.cand.address) || null;
+        const maxFlop = Number(Math.min(ev.maxAffordable, Math.max(ev.targetEscrow, chosen.escrow + 0.05)).toFixed(2));
+        console.log(`\n[DRY RUN] Wallet ${ev.cand.label} (${ev.cand.address}, proxy=${redactProxyUrl(wp)}): would run SDK direct session on up to ${shortlist.length} candidate(s) starting with ${chosen.name} (${chosen.miner}) escrow=${maxFlop} FLOP --via ${via} --max-fee-mult ${maxFeeMult}. Pass --send to execute.`);
+      }
+      const p0 = walletPlans[0];
+      return {
+        ok: true,
+        dryRun: true,
+        wallet: p0.ev.cand.label,
+        keystorePath: p0.ev.cand.keystorePath,
+        address: p0.ev.cand.address,
+        proxy: redactProxyUrl(proxyMap.get(p0.ev.cand.address) || null),
+        chosen: p0.shortlist[0],
+        batch: walletPlans.map(({ ev, shortlist }) => ({ wallet: ev.cand.label, address: ev.cand.address, escrow: ev.targetEscrow, miner: shortlist[0].name })),
+      };
     }
 
     if (!process.env[passwordEnv]) {
@@ -2249,13 +2394,17 @@ async function cmdSpend(args) {
     const profile = sdk.getFlopNetworkProfile('testnet');
     const { Keyring } = require('@polkadot/keyring');
     const keyring = new Keyring({ type: 'ed25519', ss58Format: 42 });
-    const account = keyring.addFromJson(JSON.parse(fs.readFileSync(keystorePath, 'utf8')));
-    account.decodePkcs8(process.env[passwordEnv]);
-
     const api = await sdk.connectFlopApi(TESTNET_RPC, undefined, { expectedGenesisHash: profile.expectedGenesisHash });
 
-    let lastResult = null;
-    try {
+    const runWalletPlan = async ({ ev, shortlist }, batchIdx) => {
+      if (batchIdx > 0) await sleep(batchIdx * 1500);
+      const { keystorePath, address, label } = ev.cand;
+      const { state, maxAffordable, targetEscrow } = ev;
+      const walletProxyUrl = proxyMap.get(address) || null;
+      const account = keyring.addFromJson(JSON.parse(fs.readFileSync(keystorePath, 'utf8')));
+      account.decodePkcs8(process.env[passwordEnv]);
+
+      let lastResult = null;
       for (let idx = 0; idx < shortlist.length; idx++) {
         const chosen = shortlist[idx];
         const maxFlop = Number(Math.min(maxAffordable, Math.max(targetEscrow, chosen.escrow + 0.05)).toFixed(2));
@@ -2271,7 +2420,7 @@ async function cmdSpend(args) {
           const beforeBalance = state.balanceFlop;
           const prompt = args.prompt || DEFAULT_PROMPTS[Math.floor(Math.random() * DEFAULT_PROMPTS.length)];
 
-          if (rotationNote && idx === 0) console.log(rotationNote);
+          if (rotationNote && batchIdx === 0 && idx === 0) console.log(rotationNote);
           console.log(`[SEND ${idx + 1}/${shortlist.length}] [${label}] SDK session on ${chosen.name} (${chosen.miner}), escrow=${maxFlop} FLOP (floor=${chosen.escrow.toFixed(2)}), duration=${maxDuration}s, tokens=${maxTokens}, feeCap=${maxFeeMult}x, via=${via}, offers=${chosen.offerCount}, rel=${chosen.ratio.toFixed(1)}%, proxy=${redactProxyUrl(walletProxyUrl)}...`);
           const runTimeoutMs = Math.max(240000, (maxDuration + 120) * 1000);
           const res = await withWalletProxyFetch(walletProxyUrl, proxyScope, () => runSdkSession({
@@ -2298,7 +2447,7 @@ async function cmdSpend(args) {
 
           const newChannelOpened = after.channelsTotal > beforeChannels;
           if (newChannelOpened && after.locked > state.locked) {
-            console.log(`Channel opened and currently LOCKED. Waiting 180s for late settlement (BUG 2)...`);
+            console.log(`[${label}] Channel opened and currently LOCKED. Waiting 180s for late settlement (BUG 2)...`);
             await sleep(180000);
             after = await fetchAccountState(address);
           }
@@ -2347,54 +2496,62 @@ async function cmdSpend(args) {
 
           // Only continue to next candidate if ZERO channel was submitted AND ZERO FLOP was spent
           if (zeroCostNoSubmit && idx + 1 < shortlist.length) {
-            console.log(`Zero-cost offer miss on ${chosen.name}; trying next candidate (${idx + 2}/${shortlist.length})...`);
+            console.log(`[${label}] Zero-cost offer miss on ${chosen.name}; trying next candidate (${idx + 2}/${shortlist.length})...`);
             continue;
           }
 
           const settledPaid = after.paid > state.paid;
-          if (!explicitSingle && !isPrimary) {
-            if (settledPaid) {
-              writeRotationState({
-                activeAddress: address,
-                activeLabel: label,
-                stage: 'claim',
-                lastSpentAt: new Date().toISOString(),
-              });
-              console.log(`Rotation: ${label} spend PAID — queued for faucet claim before switching to next wallet.`);
-            } else {
-              writeRotationState({
-                activeAddress: address,
-                activeLabel: label,
-                stage: 'spend',
-              });
-            }
-          }
-
-          // Hurry mode: immediately trigger detached claim right after any PAID settlement (no waiting 15m for timer)
-          if (settledPaid && !args['no-auto-claim']) {
-            const cronScript = path.join(BASE_DIR, 'cron-run.sh');
-            if (fs.existsSync(cronScript)) {
-              try {
-                const trigger = spawn(cronScript, ['claim', '--send', '--smart', '--quiet'], {
-                  detached: true,
-                  stdio: 'ignore',
-                });
-                trigger.unref();
-                console.log(`[HURRY] Triggered immediate faucet claim after PAID spend on ${label}.`);
-              } catch {}
-            }
-          }
-
           return { ok: settledPaid, wallet: label, keystorePath, address, result };
         } finally {
           proxy.server.close();
         }
       }
+      return { ok: false, wallet: label, keystorePath, address, result: lastResult };
+    };
+
+    let batchResults = [];
+    try {
+      batchResults = await Promise.all(walletPlans.map((plan, idx) => runWalletPlan(plan, idx)));
     } finally {
       try { await api.disconnect(); } catch {}
     }
 
-    return { ok: false, wallet: label, keystorePath, address, result: lastResult };
+    // Advance secondary round-robin cursor past the last secondary wallet attempted so the next tick services the next batch
+    if (!explicitSingle && secondaryPaths.length) {
+      const secondaryRan = batchResults.filter((r) => r.address !== primaryAddress);
+      if (secondaryRan.length > 0) {
+        const lastSec = secondaryRan[secondaryRan.length - 1];
+        const nextSec = findNextSecondaryAfter(secondaryPaths, lastSec.address);
+        if (nextSec) {
+          writeRotationState({
+            activeAddress: nextSec.address,
+            activeLabel: nextSec.label,
+            stage: 'spend',
+            lastBatch: batchResults.map((r) => r.wallet),
+          });
+        }
+      }
+    }
+
+    // Hurry mode: immediately trigger one detached claim sweep right after any PAID settlement (or if wallets were awaiting claim)
+    const anyPaid = batchResults.some((r) => r.ok);
+    if ((anyPaid || hasAnyAwaitingClaim) && !args['no-auto-claim']) {
+      const cronScript = path.join(BASE_DIR, 'cron-run.sh');
+      if (fs.existsSync(cronScript)) {
+        try {
+          const trigger = spawn(cronScript, ['claim', '--send', '--smart', '--quiet'], {
+            detached: true,
+            stdio: 'ignore',
+          });
+          trigger.unref();
+          const paidLabels = batchResults.filter((r) => r.ok).map((r) => r.wallet).join(', ');
+          console.log(`[HURRY] Triggered immediate multi-wallet faucet claim after PAID spend (${paidLabels || 'awaiting_claim'}).`);
+        } catch {}
+      }
+    }
+
+    if (batchResults.length === 1) return batchResults[0];
+    return { ok: anyPaid, batch: batchResults };
   } finally {
     release();
   }
@@ -2579,7 +2736,7 @@ async function cmdClaim(args) {
       let claimFetch = createProxyFetch(activeProxyUrl);
       const triedProxyKeys = new Set([activeProxyKey]);
       let proxyFailovers = 0;
-      const MAX_PROXY_FAILOVERS = 6;
+      const MAX_PROXY_FAILOVERS = 10;
       let transient429Count = 0;
       let consecutiveNetErrors = 0;
 
@@ -2850,6 +3007,9 @@ async function cmdClaim(args) {
     };
 
     // 1. Reconcile any saved pendingReceipt on any wallet first (even if caps were hit afterwards)
+    const runStartMs = Date.now();
+    const MAX_SWEEP_MS = 18 * 60 * 1000;
+    const claimedResults = [];
     for (const kp of walletPaths) {
       const address = loadWalletAddress(kp);
       const st = allState[address] || {};
@@ -2888,12 +3048,15 @@ async function cmdClaim(args) {
       if (recRes.ok && !recRes.pending && rotation.activeAddress === address) {
         advanceSecondaryRotation(address, label, 'pending receipt confirmed');
       }
-      if (!recRes.receiptCleared) return recRes;
+      if (!recRes.receiptCleared) {
+        claimedResults.push(recRes);
+        if (explicitSingle) return recRes;
+      }
     }
 
     // 2. Respect saved faucet-wide global cooldown (e.g. faucet low_balance)
-    if (allState._globalCooldownUntil && nowMs < allState._globalCooldownUntil) {
-      const remMin = ((allState._globalCooldownUntil - nowMs) / 60000).toFixed(1);
+    if (allState._globalCooldownUntil && Date.now() < allState._globalCooldownUntil) {
+      const remMin = ((allState._globalCooldownUntil - Date.now()) / 60000).toFixed(1);
       const msg = `Global faucet cooldown until ${new Date(allState._globalCooldownUntil).toISOString()} (${remMin}m remaining). Stopping safely.`;
       if (!quiet) console.log(msg);
       return { ok: false, blocked: 'rate_limited', msg };
@@ -2904,17 +3067,24 @@ async function cmdClaim(args) {
       ? walletPaths.slice()
       : [walletPaths[0], ...getRoundRobinSecondaryOrder(secondaryPaths, rotation.activeAddress)];
 
-    // 4. Walk wallets in order: skip capped / IP-capped / rate-limited wallets; advance round-robin after secondary claims
+    // 4. Sweep all eligible wallets in order (rotating proxies per wallet so each reaches 100/100 fast)
     const skipped = [];
     for (let idx = 0; idx < orderedPaths.length; idx++) {
+      if (send && claimedResults.length > 0 && (Date.now() - runStartMs) > MAX_SWEEP_MS) {
+        if (!quiet) console.log(`Claim sweep reached 18m budget after ${claimedResults.length} wallet(s); remaining wallets will run on next tick.`);
+        break;
+      }
+      if (allState._globalCooldownUntil && Date.now() < allState._globalCooldownUntil) break;
+
+      const curNowMs = Date.now();
       const kp = orderedPaths[idx];
       const address = loadWalletAddress(kp);
       const label = walletLabel(kp);
       const st = allState[address] || {};
       const isActiveSecondary = !explicitSingle && address !== primaryAddress && rotation.activeAddress === address;
 
-      if (st.rateLimitedUntil && nowMs < st.rateLimitedUntil) {
-        const remMin = ((st.rateLimitedUntil - nowMs) / 60000).toFixed(1);
+      if (st.rateLimitedUntil && curNowMs < st.rateLimitedUntil) {
+        const remMin = ((st.rateLimitedUntil - curNowMs) / 60000).toFixed(1);
         const msg = `Rate-limited (${label}) until ${new Date(st.rateLimitedUntil).toISOString()} (${remMin}m remaining).`;
         if (isActiveSecondary && rotation.stage === 'claim') advanceSecondaryRotation(address, label, 'wallet rate-limited');
         skipped.push({ label, address, blocked: 'rate_limited', msg });
@@ -2944,7 +3114,7 @@ async function cmdClaim(args) {
       const effectiveLastMs = Math.max(localLastMs, chainLastMs);
       const effectiveLastIso = effectiveLastMs > 0 ? new Date(effectiveLastMs).toISOString() : null;
       const unclaimed = computeUnclaimedSpend(before.channels, effectiveLastIso);
-      const hoursSinceLast = effectiveLastMs > 0 ? (nowMs - effectiveLastMs) / 3600000 : 999;
+      const hoursSinceLast = effectiveLastMs > 0 ? (curNowMs - effectiveLastMs) / 3600000 : 999;
 
       const minRefillSpend = Number(limits?.faucet?.agent?.minimumRefillSpendFlop ?? 0.425);
       const starterGrantFlop = Number(limits?.faucet?.agent?.grantFlop ?? 5);
@@ -2968,29 +3138,32 @@ async function cmdClaim(args) {
       let proxyUrl = proxyMap.get(address) || null;
       let proxyKey = proxyBucketKey(proxyUrl, directExitIp);
       let proxyDisp = redactProxyUrl(proxyUrl, directExitIp);
-      let ipGrants = getProxyIpGrants(allState, proxyKey, nowMs);
+      let ipGrants = getProxyIpGrants(allState, proxyKey, curNowMs);
       let proxyCoolUntil = getProxyCooldownUntil(allState, proxyKey);
 
-      // If this wallet's IP/proxy is cooled down or at daily IP cap, automatically switch to an unused healthy spare proxy from the pool
-      if (!ignoreIpCap && ((proxyCoolUntil && nowMs < proxyCoolUntil) || ipGrants.length >= ipGrantsPerDay)) {
+      // Rotate proxy proactively:
+      // 1) Mandatory switch if current IP/proxy is cooled down or at 3/3 daily grants (with on-demand proxifly+proxyscrape refresh)
+      // 2) Proactive load-balance switch if current proxy already has grants and a fresher 0-grant unused private proxy exists
+      const needsMandatorySwitch = !ignoreIpCap && ((proxyCoolUntil && curNowMs < proxyCoolUntil) || ipGrants.length >= ipGrantsPerDay);
+      if (needsMandatorySwitch) {
         let spare = pickSpareProxy({
           address,
           proxyMap,
           allState,
           ipGrantsPerDay,
-          nowMs,
+          nowMs: curNowMs,
           excludeKeys: new Set([proxyKey]),
         });
         if (!spare && send && !args['no-free-proxies'] && process.env.FLOP_USE_FREE_PROXIES !== '0') {
           try {
-            const refreshed = await refreshFreeProxies({ sampleSize: 160, targetWorking: 12, quiet: true });
+            const refreshed = await refreshFreeProxies({ sampleSize: 200, targetWorking: 20, quiet: true });
             proxyMap._freePool = refreshed.proxies.map((x) => x.url).filter((p) => !(proxyMap._pool || []).includes(p));
             spare = pickSpareProxy({
               address,
               proxyMap,
               allState,
               ipGrantsPerDay,
-              nowMs,
+              nowMs: curNowMs,
               excludeKeys: new Set([proxyKey]),
             });
           } catch {}
@@ -3000,7 +3173,7 @@ async function cmdClaim(args) {
           proxyUrl = spare;
           proxyKey = proxyBucketKey(spare);
           proxyDisp = redactProxyUrl(spare);
-          ipGrants = getProxyIpGrants(allState, proxyKey, nowMs);
+          ipGrants = getProxyIpGrants(allState, proxyKey, curNowMs);
           proxyCoolUntil = getProxyCooldownUntil(allState, proxyKey);
           proxyMap.set(address, spare);
           if (send && (proxyMap._pool || []).includes(spare)) {
@@ -3011,11 +3184,37 @@ async function cmdClaim(args) {
             console.log(`Proxy pool: switched [${label}] from cooled/capped ${oldDisp} to spare proxy ${proxyDisp}.`);
           }
         }
+      } else if (!ignoreIpCap && ipGrants.length > 0 && (proxyMap._pool?.length || 0) > 1) {
+        const fresher = pickSpareProxy({
+          address,
+          proxyMap,
+          allState,
+          ipGrantsPerDay,
+          nowMs: curNowMs,
+          excludeKeys: new Set([proxyKey]),
+          preferUnusedPrivateOnly: true,
+        });
+        if (fresher && getProxyIpGrants(allState, proxyBucketKey(fresher), curNowMs).length < ipGrants.length) {
+          const oldDisp = proxyDisp;
+          proxyUrl = fresher;
+          proxyKey = proxyBucketKey(fresher);
+          proxyDisp = redactProxyUrl(fresher);
+          ipGrants = getProxyIpGrants(allState, proxyKey, curNowMs);
+          proxyCoolUntil = getProxyCooldownUntil(allState, proxyKey);
+          proxyMap.set(address, fresher);
+          if (send) {
+            allState._walletProxyOverride = { ...(allState._walletProxyOverride || {}), [address]: proxyKey };
+            writeJsonAtomic(CLAIM_STATE_FILE, allState);
+          }
+          if (!quiet || !send) {
+            console.log(`Proxy balance: rotated [${label}] from ${oldDisp} to fresher proxy ${proxyDisp} (${ipGrants.length}/${ipGrantsPerDay} grants).`);
+          }
+        }
       }
 
       // Per-IP / per-proxy cooldown (CF 1015 / WAF / IP-level 429 on this wallet's current IP/proxy only)
-      if (!ignoreIpCap && proxyCoolUntil && nowMs < proxyCoolUntil) {
-        const remMin = ((proxyCoolUntil - nowMs) / 60000).toFixed(1);
+      if (!ignoreIpCap && proxyCoolUntil && curNowMs < proxyCoolUntil) {
+        const remMin = ((proxyCoolUntil - curNowMs) / 60000).toFixed(1);
         const msg = `Proxy/IP cooldown (${label}/${proxyDisp}) until ${new Date(proxyCoolUntil).toISOString()} (${remMin}m remaining).`;
         if (isActiveSecondary && rotation.stage === 'claim') advanceSecondaryRotation(address, label, 'proxy cooldown');
         skipped.push({ label, address, blocked: 'rate_limited', msg });
@@ -3087,7 +3286,14 @@ async function cmdClaim(args) {
           advanceSecondaryRotation(address, label, `faucet ${res.blocked}`);
         }
       }
-      return res;
+      claimedResults.push(res);
+      if (explicitSingle || args['single-wallet']) return res;
+    }
+
+    if (claimedResults.length > 0) {
+      return claimedResults.length === 1
+        ? claimedResults[0]
+        : { ok: claimedResults.some((r) => r.ok), results: claimedResults };
     }
 
     // No wallet was claimable this run
@@ -3172,12 +3378,14 @@ async function cmdReclaim(args) {
           address: loadWalletAddress(walletPaths[0]),
           ids: [singleChannel],
         }]
-      : await Promise.all(
-          walletPaths.map(async (kp) => {
+      : await mapWithConcurrency(
+          walletPaths,
+          2,
+          async (kp) => {
             const address = loadWalletAddress(kp);
             const ids = await fetchReclaimableChannelIds(address);
             return { keystorePath: kp, label: walletLabel(kp), address, ids };
-          })
+          }
         );
 
     const activeTargets = targets.filter((t) => t.ids.length > 0);
@@ -3437,8 +3645,8 @@ async function cmdProxyCheck(args) {
 }
 
 async function cmdProxyRefresh(args) {
-  const sampleSize = Number(args.sample ?? 180);
-  const targetWorking = Number(args.target ?? 15);
+  const sampleSize = Number(args.sample ?? 200);
+  const targetWorking = Number(args.target ?? 20);
   const quiet = Boolean(args.quiet);
   const res = await refreshFreeProxies({ sampleSize, targetWorking, quiet: quiet || Boolean(args.json) });
   if (args.json) {
@@ -3471,12 +3679,13 @@ async function main() {
 Commands:
   audit                      Read-only balance, REST channels, vouchers, proxies & faucet status (all wallets by default)
   proxy-check                Test each wallet's configured proxy, exit IP, and faucet reachability
-  proxy-refresh              Fetch & verify working free proxies from proxifly into state/free-proxies.json (Tier-2 failover)
-    --sample <N>             Unique /16 subnets to test (default: 180)
-    --target <N>             Target working proxies to cache (default: 15)
+  proxy-refresh              Fetch & verify working free proxies from proxifly + proxyscrape into state/free-proxies.json
+    --sample <N>             Unique /16 subnets to test (default: 200)
+    --target <N>             Target working proxies to cache (default: 20)
   spend [--send]             10-gate discovery + sr25519 info-proof + direct /session/offer SDK session (DRY RUN without --send)
-    --escrow <N>             Exact escrow in FLOP (default: auto half-balance, 5..25 at >25x gas)
-    --min-escrow <N>         Min target escrow in FLOP (default: 5.0 at >25x gas, 1.0 otherwise)
+    --parallel <N>           Max concurrent wallets per multi-wallet spend run (default: 3 when proxy-scope=faucet)
+    --escrow <N>             Exact escrow in FLOP (default: auto half-balance, 2.1..25 at >25x gas)
+    --min-escrow <N>         Min target escrow in FLOP (default: 2.1 at >25x gas, 1.0 otherwise)
     --max-escrow <N>         Max target escrow in FLOP (default: 25.0)
     --max-fee-mult <N>       Max fee multiplier ceiling passed to SDK (default: 110)
     --via <offer|auto|force> Channel open mode (default: offer)
@@ -3487,11 +3696,12 @@ Commands:
     --skip-proof             Fallback to /health probe instead of /session/info-proof
     --ignore-cooldown        Bypass 30m channel age gate (not recommended)
     --no-auto-claim          Skip immediate detached faucet claim after a PAID spend
-  claim [--send]             Direct async faucet refill with saved nonce, receipt polling & proxy failover (DRY RUN without --send)
+  claim [--send]             Direct async faucet refill sweep with saved nonce, receipt polling & proxy failover (DRY RUN without --send)
     --smart                  Smart mode (auto-hurries when proxy pool >= 2 IPs; pass --batch to hold for larger batches)
     --hurry                  Always claim immediately after any qualifying PAID spend
     --batch                  Force smart batching even when using a proxy pool
-    --no-free-proxies        Disable proxifly Tier-2 free proxy fallback
+    --single-wallet          Stop after claiming the first eligible wallet instead of sweeping all eligible wallets
+    --no-free-proxies        Disable proxifly + proxyscrape Tier-2 free proxy fallback
     --ignore-ip-cap          Bypass local per-IP 24h grant cap and local proxy cooldown checks
     --max-attempts <N>       Max 503 retries per run (default: 45)
   reclaim [--send]           Sweep expired open/pendingAck/settling channels across all wallets (DRY RUN without --send)
