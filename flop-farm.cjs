@@ -203,8 +203,11 @@ async function fetchJson(url, { timeoutMs = 15000, retries = 4 } = {}) {
       if (!resp.ok) {
         const err = new Error(`HTTP ${resp.status} for ${url}`);
         err.status = resp.status;
+        const retryAfter = Number(resp.headers.get('retry-after'));
+        if (Number.isFinite(retryAfter) && retryAfter > 0) {
+          err.retryAfter = retryAfter;
+        }
         if ([429, 502, 503, 504].includes(resp.status) && i < retries - 1) {
-          const retryAfter = Number(resp.headers.get('retry-after'));
           const baseMs = Number.isFinite(retryAfter) && retryAfter > 0
             ? Math.min(retryAfter * 1000, 10000)
             : 1500 * (i + 1);
@@ -256,6 +259,8 @@ const FAUCET_HEADERS = {
   'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
 };
 const BASE_OPEN_FEE_FLOP = 0.0121;
+const BASE_TIMEOUT_FEE_FLOP = 0.0136;
+const EXISTENTIAL_DEPOSIT_FLOP = 0.01;
 const DEFAULT_PROMPTS = [
   'Explain how a write-ahead log survives a crash between fsync and checkpoint commit, with the recovery steps in order.',
   'Compare optimistic and pessimistic concurrency control for a ledger that must stay consistent across three regions.',
@@ -1366,12 +1371,48 @@ async function fetchAccountState(address) {
   };
 }
 
+async function fetchAccountTransactionsPage(address, limit, offset) {
+  const bases = [READER_BASE, FLOPSCAN_BASE];
+  const maxAttempts = 8;
+  let lastErr;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const base = bases[attempt % bases.length];
+    const url = `${base}/api/accounts/${address}/transactions?limit=${limit}&offset=${offset}`;
+    try {
+      const resp = await fetchJson(url, { timeoutMs: 20000, retries: 1 });
+      const rows = Array.isArray(resp) ? resp : resp?.data;
+      if (!Array.isArray(rows)) {
+        throw new Error(`Unexpected transactions payload from ${base}`);
+      }
+      return rows;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts - 1) {
+        const round = Math.floor(attempt / bases.length) + 1;
+        let delayMs;
+        if (attempt % bases.length === 0) {
+          // Immediately try alternate host (flopscan) after brief pause
+          delayMs = 300;
+        } else if (err.status === 429) {
+          delayMs = err.retryAfter
+            ? Math.min(err.retryAfter * 1000, 15000)
+            : Math.min(3000 * round, 12000);
+        } else {
+          delayMs = Math.min(1800 * round, 8000);
+        }
+        await sleep(delayMs + Math.floor(Math.random() * 500));
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function fetchOnChainFaucetGrants24h(address, faucetSigner = null) {
   const nowMs = Date.now();
   const cutoffMs = nowMs - 86400000;
   let signer = faucetSigner;
   if (!signer) {
-    const limits = await fetchJson(`${FAUCET_BASE}/limits`, { timeoutMs: 10000, retries: 2 }).catch(() => null);
+    const limits = await fetchJson(`${FAUCET_BASE}/limits`, { timeoutMs: 10000, retries: 4 }).catch(() => null);
     signer = limits?.faucet?.signer || null;
   }
   if (!signer) return null;
@@ -1381,11 +1422,7 @@ async function fetchOnChainFaucetGrants24h(address, faucetSigner = null) {
   for (let offset = 0; offset < 500; offset += PAGE) {
     let rows;
     try {
-      const resp = await fetchJson(
-        `${READER_BASE}/api/accounts/${address}/transactions?limit=${PAGE}&offset=${offset}`,
-        { timeoutMs: 15000, retries: 2 }
-      );
-      rows = Array.isArray(resp) ? resp : (resp.data || []);
+      rows = await fetchAccountTransactionsPage(address, PAGE, offset);
     } catch {
       if (offset === 0) return null;
       break;
@@ -1474,14 +1511,59 @@ function getMinerCooldowns() {
   return active;
 }
 
-function setMinerCooldown(miner, reason, minutes = 60) {
-  const active = getMinerCooldowns();
-  active[miner] = {
-    until: Date.now() + minutes * 60000,
-    untilIso: new Date(Date.now() + minutes * 60000).toISOString(),
+function setMinerCooldown(miner, reason, baseMinutes = 60, { escalate = false } = {}) {
+  const now = Date.now();
+  const raw = readJsonSafe(MINER_COOLDOWN_FILE, {});
+  const kept = {};
+  const DAY_MS = 24 * 3600 * 1000;
+  for (const [k, info] of Object.entries(raw)) {
+    if (!info) continue;
+    const lastAt = info.lastAt || info.until || 0;
+    if (info.until > now || (now - lastAt) < DAY_MS) kept[k] = info;
+  }
+  const prev = kept[miner];
+  const recentStrikes = prev && prev.lastAt && (now - prev.lastAt) < DAY_MS ? Number(prev.strikes || 1) : 0;
+  const strikes = recentStrikes + 1;
+  let minutes = baseMinutes;
+  if (escalate) {
+    // 1st strike: baseMinutes (e.g. 120m), 2nd in 24h: 360m (6h), 3rd+: 1440m (24h)
+    minutes = strikes === 1 ? baseMinutes : (strikes === 2 ? Math.max(baseMinutes * 3, 360) : 1440);
+  }
+  kept[miner] = {
+    until: now + minutes * 60000,
+    untilIso: new Date(now + minutes * 60000).toISOString(),
+    lastAt: now,
+    strikes,
     reason,
   };
-  writeJsonAtomic(MINER_COOLDOWN_FILE, active);
+  writeJsonAtomic(MINER_COOLDOWN_FILE, kept);
+  return { minutes, strikes };
+}
+
+async function fetchMinerLiveWinrate(miner, nowMs = Date.now()) {
+  try {
+    const resp = await fetchJson(`${READER_BASE}/api/compute-channels?miner=${miner}&limit=100`, { timeoutMs: 10000, retries: 1 }).catch(() =>
+      fetchJson(`${FLOPSCAN_BASE}/api/compute-channels?miner=${miner}&limit=100`, { timeoutMs: 10000, retries: 1 })
+    );
+    const list = resp?.data || [];
+    let paid = 0, refunded = 0, staleLocked = 0, freshLocked = 0;
+    for (const c of list) {
+      const ps = (c.paymentStatus || '').toUpperCase();
+      const openedMs = parseTimestampMs(c.openedAt) || 0;
+      const ageMin = openedMs ? (nowMs - openedMs) / 60000 : 0;
+      if (ps === 'PAID') paid++;
+      else if (ps === 'REFUNDED') refunded++;
+      else if (ps === 'LOCKED') {
+        if (ageMin > 20) staleLocked++;
+        else freshLocked++;
+      }
+    }
+    const resolved = paid + refunded + staleLocked;
+    const liveWinPct = resolved > 0 ? (paid / resolved) * 100 : null;
+    return { paid, refunded, staleLocked, freshLocked, resolved, liveWinPct };
+  } catch {
+    return null;
+  }
 }
 
 const TESTNET_RPC_HTTP = 'https://testnet.flop.network';
@@ -1757,6 +1839,7 @@ async function discoverCandidates({
   minSlots = 5,
   maxInProgress = 20,
   minReliability = 55.0,
+  minLiveWinrate = 55.0,
   skipProof = false,
 }) {
   const [modelsResp, ...dirSettled] = await Promise.all([
@@ -1866,6 +1949,12 @@ async function discoverCandidates({
           if (dEsc !== null && dEsc > maxEscrow) return null;
         }
 
+        // Gate 11: live recent-channel settlement rate (catches miners with stale high all-time ratio that are currently timing out)
+        const live = minLiveWinrate > 0 ? await fetchMinerLiveWinrate(m.miner, nowMs) : null;
+        if (live && live.resolved >= 5 && live.liveWinPct !== null && live.liveWinPct < minLiveWinrate) {
+          return null;
+        }
+
         const minOfferEscrow = directOffer?.offer
           ? (parsePlanckToFlop(directOffer.offer.minEscrow) ?? Math.min(...matching.map((o) => parsePlanckToFlop(o.offer.minEscrow))))
           : Math.min(...matching.map((o) => parsePlanckToFlop(o.offer.minEscrow)));
@@ -1878,6 +1967,10 @@ async function discoverCandidates({
           offerCount: matching.length,
           escrow: minOfferEscrow,
           ratio,
+          liveWinPct: live?.liveWinPct ?? null,
+          liveResolved: live?.resolved ?? 0,
+          livePaid: live?.paid ?? 0,
+          liveStaleLocked: live?.staleLocked ?? 0,
           settled,
           total,
           slots,
@@ -1895,8 +1988,11 @@ async function discoverCandidates({
     for (const r of evaluated) if (r) results.push(r);
   }
 
-  // Sort: highest reliability tier (5% buckets) -> larger model (32b > 14b > 8b > 4b for more Gn) -> lowest in_progress -> most slots -> cheapest floor
+  // Sort: highest live settlement winrate tier (10% buckets) -> highest all-time reliability tier (5% buckets) -> larger model -> lowest in_progress -> most slots -> cheapest floor
   results.sort((a, b) => {
+    const aLive = a.liveResolved >= 5 && a.liveWinPct !== null ? Math.floor(a.liveWinPct / 10) : Math.floor(a.ratio / 10);
+    const bLive = b.liveResolved >= 5 && b.liveWinPct !== null ? Math.floor(b.liveWinPct / 10) : Math.floor(b.ratio / 10);
+    if (bLive !== aLive) return bLive - aLive;
     const aTier = Math.floor(a.ratio / 5);
     const bTier = Math.floor(b.ratio / 5);
     if (bTier !== aTier) return bTier - aTier;
@@ -1909,6 +2005,9 @@ async function discoverCandidates({
     const aSlots = a.slots ?? 5;
     const bSlots = b.slots ?? 5;
     if (bSlots !== aSlots) return bSlots - aSlots;
+    const aLiveRaw = a.liveWinPct ?? a.ratio;
+    const bLiveRaw = b.liveWinPct ?? b.ratio;
+    if (bLiveRaw !== aLiveRaw) return bLiveRaw - aLiveRaw;
     if (b.ratio !== a.ratio) return b.ratio - a.ratio;
     return a.escrow - b.escrow;
   });
@@ -2156,6 +2255,7 @@ async function cmdSpend(args) {
   const minSlots = Number(args['min-slots'] ?? 5);
   const maxInProgress = Number(args['max-in-progress'] ?? 20);
   const minReliability = Number(args['min-reliability'] ?? 55.0);
+  const minLiveWinrate = Number(args['min-live-winrate'] ?? 55.0);
   const maxDuration = Number(args['max-duration'] ?? 900);
   const maxTokens = Number(args['max-tokens'] ?? 1024);
   const via = args.via || 'offer';
@@ -2177,15 +2277,16 @@ async function cmdSpend(args) {
       return { ok: false, blocked: 'high_gas', feeMult, msg };
     }
 
-    // Hard gas reserve: keep at least max(2.0 FLOP, 2.1x open fee) free so 1.0x open + 1.1x reclaim fee are always covered
+    // Hard gas reserve: keep enough free AFTER open fee so a wallet NEVER drops below ~1.35x timeout fee (avoids 1.2 FLOP deadlocks at 100x gas!)
     const estOpenFee = feeMult !== null ? BASE_OPEN_FEE_FLOP * feeMult : 1.21;
+    const estTimeoutFee = feeMult !== null ? BASE_TIMEOUT_FEE_FLOP * feeMult : 1.36;
+    const minPostOpenReserve = Math.max(1.0, estTimeoutFee * 1.35 + 0.15);
     const gasBuffer = args['gas-buffer'] !== undefined
       ? Number(args['gas-buffer'])
-      : Number(Math.max(2.0, estOpenFee * 2.1).toFixed(2));
+      : Number(Math.max(2.0, estOpenFee + minPostOpenReserve).toFixed(2));
     const highGas = feeMult !== null && feeMult > 25.0;
     const explicitEscrow = args.escrow !== undefined ? Number(args.escrow) : null;
-    // High-gas sizing: prefer >= 3.0 FLOP when affordable, but allow down to 2.1 FLOP so 4.9–5.5 FLOP starter wallets
-    // can bootstrap at ~100x gas (2.46 FLOP escrow -> ~4 FLOP 2x refill -> net positive while keeping >= 1.3 FLOP reclaim reserve)
+    // High-gas sizing: require >= 3.0 FLOP when affordable, allow >= 2.1 FLOP only if post-open reserve stays >= ~2.0 FLOP
     const preferredMinEscrow = args['min-escrow'] !== undefined ? Number(args['min-escrow']) : (highGas ? 3.0 : 1.0);
     const minEscrow = args['min-escrow'] !== undefined ? Number(args['min-escrow']) : (highGas ? 2.1 : 1.0);
     const maxEscrow = args['max-escrow'] !== undefined ? Number(args['max-escrow']) : 25.0;
@@ -2323,6 +2424,7 @@ async function cmdSpend(args) {
       minSlots,
       maxInProgress,
       minReliability,
+      minLiveWinrate,
       skipProof,
     });
 
@@ -2332,13 +2434,14 @@ async function cmdSpend(args) {
         const ev = selectedEvals[0];
         const wp = proxyMap.get(ev.cand.address) || null;
         console.log(`Wallet: ${ev.cand.address} (${ev.cand.label}, proxy=${redactProxyUrl(wp)}${wp ? `/${proxyScope}` : ''}) | Balance: ${ev.state.balanceFlop.toFixed(6)} FLOP | Locked: ${ev.state.lockedEscrowFlop.toFixed(2)} FLOP | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x)`);
-        console.log(`Sizing: targetEscrow=${ev.targetEscrow.toFixed(2)} FLOP | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minRel=${minReliability}%`);
+        console.log(`Sizing: targetEscrow=${ev.targetEscrow.toFixed(2)} FLOP | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minRel=${minReliability}% | minLive=${minLiveWinrate}%`);
       } else {
-        console.log(`Batch: ${selectedEvals.length} wallets | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x) | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens}`);
+        console.log(`Batch: ${selectedEvals.length} wallets | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x) | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minLive=${minLiveWinrate}%`);
       }
-      console.log(`Discovery: ${disc.totalDiscovered} unique (${dirSummary}) -> ${disc.passedPre} passed G1-5 -> ${disc.candidates.length} passed ALL 10 GATES (offer floor <= ${maxBatchEscrow.toFixed(2)} FLOP)`);
+      console.log(`Discovery: ${disc.totalDiscovered} unique (${dirSummary}) -> ${disc.passedPre} passed G1-5 -> ${disc.candidates.length} passed ALL GATES (offer floor <= ${maxBatchEscrow.toFixed(2)} FLOP)`);
       for (const c of disc.candidates.slice(0, 10)) {
-        console.log(`  ${c.name.padEnd(20)} | ${c.miner} | ${c.slug.padEnd(20)} | floor=${c.escrow.toFixed(2)} (x${c.offerCount}) | rel=${c.ratio.toFixed(1)}% (${c.settled}/${c.total}) | slots=${c.slots ?? '?'} | in_prog=${c.inProgress ?? '?'} | age=${c.ageMin.toFixed(1)}m | ${c.probe}`);
+        const liveStr = c.liveWinPct !== null ? `${c.liveWinPct.toFixed(0)}%(${c.livePaid}/${c.liveResolved})` : 'N/A';
+        console.log(`  ${c.name.padEnd(20)} | ${c.miner} | ${c.slug.padEnd(20)} | floor=${c.escrow.toFixed(2)} (x${c.offerCount}) | rel=${c.ratio.toFixed(1)}% | live=${liveStr.padEnd(12)} | slots=${c.slots ?? '?'} | in_prog=${c.inProgress ?? '?'} | age=${c.ageMin.toFixed(1)}m | ${c.probe}`);
       }
     }
 
@@ -2483,15 +2586,16 @@ async function cmdSpend(args) {
           lastResult = result;
           console.log(`SPEND RESULT: ${JSON.stringify(result)}`);
 
-          // Apply 60m per-miner cooldown if MinerCapacityFullyReserved, OfferNonceUsed, OfferExpired, or stayed LOCKED
+          // Apply escalating per-miner cooldowns (repeat timeouts get 2h -> 6h -> 24h bans)
           if (rawOut.includes('MinerCapacityFullyReserved')) {
-            setMinerCooldown(chosen.miner, 'MinerCapacityFullyReserved', 60);
+            setMinerCooldown(chosen.miner, 'MinerCapacityFullyReserved', 60, { escalate: true });
           } else if (rawOut.includes('OfferNonceUsed')) {
             setMinerCooldown(chosen.miner, 'OfferNonceUsed', 30);
           } else if (rawOut.includes('OfferExpired')) {
             setMinerCooldown(chosen.miner, 'OfferExpired', 30);
           } else if (newChannelOpened && after.locked > state.locked) {
-            setMinerCooldown(chosen.miner, 'stayed_LOCKED', 60);
+            const cInfo = setMinerCooldown(chosen.miner, 'stayed_LOCKED', 120, { escalate: true });
+            console.log(`[${label}] Cooled down ${chosen.name} for ${cInfo.minutes}m (strike #${cInfo.strikes} in 24h, stayed_LOCKED).`);
           }
 
           // Only continue to next candidate if ZERO channel was submitted AND ZERO FLOP was spent
@@ -3363,6 +3467,7 @@ async function cmdReclaim(args) {
   const quiet = Boolean(args.quiet);
   const force = Boolean(args.force);
   const anyway = Boolean(args.anyway);
+  const maxReclaimMult = Number(args['max-reclaim-mult'] ?? 45.0);
   const singleChannel = typeof args.channel === 'string' ? args.channel : null;
   const { paths: walletPaths } = resolveWalletPaths(args);
   const passwordEnv = args['password-env'] || 'FLOP_KEY_PASSWORD';
@@ -3411,7 +3516,8 @@ async function cmdReclaim(args) {
       const m = await api.query.transactionPayment.nextFeeMultiplier();
       mult = Number(BigInt(m.toString())) / 1e18;
     } catch {}
-    const feeEstFlop = BASE_OPEN_FEE_FLOP * (mult || 1);
+    const feeEstFlop = BASE_TIMEOUT_FEE_FLOP * (mult || 1);
+    const minFreeForTx = feeEstFlop * 1.06 + EXISTENTIAL_DEPOSIT_FLOP;
 
     const head = (await api.rpc.chain.getHeader()).number.toNumber();
     const results = [];
@@ -3437,11 +3543,9 @@ async function cmdReclaim(args) {
         freeBalFlop = Number(acctInfo.data.free.toBigInt() / (10n ** 12n)) / 1e6;
       } catch {}
 
+      // Fetch on-chain channel metadata first and sort largest escrow first so big reclaims unlock balance for smaller ones
+      const loadedChannels = [];
       for (const id of ids) {
-        if (send && freeBalFlop !== null && freeBalFlop < feeEstFlop + 1.0) {
-          if (!quiet) console.log(`RECLAIM GAS GUARD [${label}]: free balance ${freeBalFlop.toFixed(4)} FLOP < feeEst(${feeEstFlop.toFixed(4)}) + 1.0 FLOP reserve. Stopping wallet.`);
-          break;
-        }
         const raw = await api.query.computeChannel.channels(id);
         if (!raw || raw.isNone) {
           results.push({ wallet: label, address, channel: id, ok: false, code: 'NOT_FOUND' });
@@ -3449,6 +3553,12 @@ async function cmdReclaim(args) {
         }
         const j = raw.toJSON();
         const state = decodeChannelState(j);
+        const escrowFlop = Number(BigInt(j.escrow ?? 0) / (10n ** 12n)) / 1e6;
+        loadedChannels.push({ id, j, state, escrowFlop });
+      }
+      loadedChannels.sort((a, b) => b.escrowFlop - a.escrowFlop);
+
+      for (const { id, j, state, escrowFlop } of loadedChannels) {
         if (!['open', 'pendingAck', 'settling'].includes(state)) {
           results.push({ wallet: label, address, channel: id, state, ok: false, code: 'NOT_RECLAIMABLE' });
           continue;
@@ -3458,7 +3568,6 @@ async function cmdReclaim(args) {
         const openedAt = Number(j.openedAt ?? j.opened_at ?? 0);
         const maxDuration = Number(j.sla?.maxDuration ?? j.maxDuration ?? j.max_duration ?? 0);
         const blocksLeft = state === 'open' && openedAt && maxDuration ? (openedAt + maxDuration - head) : null;
-        const escrowFlop = Number(BigInt(j.escrow ?? 0) / (10n ** 12n)) / 1e6;
 
         if (state === 'open' && blocksLeft === null && !anyway) {
           results.push({ wallet: label, address, channel: id, state, call, escrowFlop, ok: false, code: 'NO_DEADLINE' });
@@ -3468,15 +3577,34 @@ async function cmdReclaim(args) {
           results.push({ wallet: label, address, channel: id, state, call, escrowFlop, blocksLeft, ok: false, code: 'NOT_DUE' });
           continue;
         }
-        if (!force && escrowFlop < feeEstFlop * 1.5) {
+        if (!force && escrowFlop < feeEstFlop * 2.0) {
           results.push({ wallet: label, address, channel: id, state, call, escrowFlop, feeEstFlop: Number(feeEstFlop.toFixed(4)), mult: Number(mult.toFixed(2)), ok: false, code: 'SKIP_NOT_WORTH_FEE' });
+          continue;
+        }
+        // Gas-aware deferral: when gas > maxReclaimMult (default 45x), only reclaim immediately if fee <= 25% of escrow AND net gain >= 3.0 FLOP
+        const worthHighGas = escrowFlop >= feeEstFlop * 4.0 && (escrowFlop - feeEstFlop) >= 3.0;
+        if (!force && mult > maxReclaimMult && !worthHighGas) {
+          results.push({ wallet: label, address, channel: id, state, call, escrowFlop, feeEstFlop: Number(feeEstFlop.toFixed(4)), mult: Number(mult.toFixed(2)), ok: false, code: 'DEFER_HIGH_GAS' });
+          if (!quiet && !send) {
+            const feePct = escrowFlop > 0 ? ((feeEstFlop / escrowFlop) * 100).toFixed(0) : '?';
+            console.log(`[DEFER] [${label}] ${id.slice(0, 14)}... escrow=${escrowFlop.toFixed(2)} FLOP deferred at ${mult.toFixed(1)}x gas (fee=${feeEstFlop.toFixed(2)} FLOP = ${feePct}% of escrow; waits for <=${maxReclaimMult}x or pass --force)`);
+          }
+          continue;
+        }
+
+        if (freeBalFlop !== null && freeBalFlop < minFreeForTx) {
+          results.push({ wallet: label, address, channel: id, state, call, escrowFlop, freeBalFlop: Number(freeBalFlop.toFixed(4)), minFreeForTx: Number(minFreeForTx.toFixed(4)), mult: Number(mult.toFixed(2)), ok: false, code: 'WAIT_LOW_GAS_BAL' });
+          if (!quiet) {
+            const neededMult = ((freeBalFlop - EXISTENTIAL_DEPOSIT_FLOP) / (BASE_TIMEOUT_FEE_FLOP * 1.06)).toFixed(1);
+            console.log(`RECLAIM GAS GUARD [${label}]: free=${freeBalFlop.toFixed(4)} FLOP < txFee(${feeEstFlop.toFixed(4)} * 1.06 + ${EXISTENTIAL_DEPOSIT_FLOP})=${minFreeForTx.toFixed(4)} FLOP at ${mult.toFixed(1)}x (will unlock when gas <= ${neededMult}x).`);
+          }
           continue;
         }
 
         if (!send) {
           const entry = { wallet: label, address, channel: id, state, call, escrowFlop, feeEstFlop: Number(feeEstFlop.toFixed(4)), mult: Number(mult.toFixed(2)), blocksLeft, ok: true, dryRun: true };
           results.push(entry);
-          if (!quiet) console.log(`[DRY RUN] [${label}] Would call computeChannel.${call}(${id.slice(0, 14)}...) state=${state} escrow=${escrowFlop.toFixed(4)} FLOP feeEst=${feeEstFlop.toFixed(4)} FLOP`);
+          if (!quiet) console.log(`[DRY RUN] [${label}] Would call computeChannel.${call}(${id.slice(0, 14)}...) state=${state} escrow=${escrowFlop.toFixed(4)} FLOP feeEst=${feeEstFlop.toFixed(4)} FLOP (net +${(escrowFlop - feeEstFlop).toFixed(2)} FLOP)`);
           continue;
         }
 
@@ -3521,13 +3649,18 @@ async function cmdReclaim(args) {
           await sleep(4000);
         }
 
-        const entry = { action: 'reclaim', wallet: label, address, channel: id, state, call, escrowFlop, ...txRes };
+        const entry = { action: 'reclaim', wallet: label, address, channel: id, state, call, escrowFlop, feeEstFlop: Number(feeEstFlop.toFixed(4)), mult: Number(mult.toFixed(2)), ...txRes };
         results.push(entry);
         appendHistory(entry);
         if (txRes.ok) {
           closedCount++;
-          if (call === 'timeout' || call === 'expireForceOpen') reclaimedFlop += escrowFlop;
-          console.log(`RECLAIMED [${label}] ${id.slice(0, 14)}... via ${call} (~${escrowFlop.toFixed(4)} FLOP) tx=${txRes.txHash}`);
+          if (call === 'timeout' || call === 'expireForceOpen') {
+            reclaimedFlop += escrowFlop;
+            if (freeBalFlop !== null) freeBalFlop = Math.max(0, freeBalFlop - feeEstFlop + escrowFlop);
+          } else if (freeBalFlop !== null) {
+            freeBalFlop = Math.max(0, freeBalFlop - feeEstFlop);
+          }
+          console.log(`RECLAIMED [${label}] ${id.slice(0, 14)}... via ${call} (~${escrowFlop.toFixed(4)} FLOP, fee~${feeEstFlop.toFixed(2)} @ ${mult.toFixed(1)}x) tx=${txRes.txHash}`);
         } else if (!quiet || !['NOT_EXPIRED', 'NOT_DUE'].includes(txRes.code)) {
           console.log(`RECLAIM [${label}] ${id.slice(0, 14)}... ${call} -> ${txRes.code}: ${txRes.message || ''}`);
         }
@@ -3537,11 +3670,13 @@ async function cmdReclaim(args) {
     if (!quiet || closedCount > 0) {
       const notDue = results.filter((r) => r.code === 'NOT_DUE').length;
       const skippedFee = results.filter((r) => r.code === 'SKIP_NOT_WORTH_FEE').length;
+      const deferredHighGas = results.filter((r) => r.code === 'DEFER_HIGH_GAS').length;
+      const waitLowBal = results.filter((r) => r.code === 'WAIT_LOW_GAS_BAL').length;
       const eligible = results.filter((r) => r.dryRun).length;
       if (!send) {
-        console.log(`RECLAIM [DRY RUN]: wallets=${activeTargets.length}/${targets.length} checked=${totalChecked} eligible=${eligible} notDue=${notDue} skippedFee=${skippedFee} (feeEst=${feeEstFlop.toFixed(4)} FLOP @ ${mult.toFixed(1)}x)`);
+        console.log(`RECLAIM [DRY RUN]: wallets=${activeTargets.length}/${targets.length} checked=${totalChecked} eligible=${eligible} deferredHighGas=${deferredHighGas} waitLowBal=${waitLowBal} notDue=${notDue} skippedFee=${skippedFee} (feeEst=${feeEstFlop.toFixed(4)} FLOP @ ${mult.toFixed(1)}x, maxReclaimMult=${maxReclaimMult}x)`);
       } else {
-        console.log(`RECLAIM DONE: wallets=${activeTargets.length}/${targets.length} checked=${totalChecked} closed=${closedCount} (~${reclaimedFlop.toFixed(4)} FLOP) notDue=${notDue} skippedFee=${skippedFee}`);
+        console.log(`RECLAIM DONE: wallets=${activeTargets.length}/${targets.length} checked=${totalChecked} closed=${closedCount} (~${reclaimedFlop.toFixed(4)} FLOP) deferredHighGas=${deferredHighGas} waitLowBal=${waitLowBal} notDue=${notDue} skippedFee=${skippedFee}`);
       }
     }
 
@@ -3690,7 +3825,8 @@ Commands:
     --max-fee-mult <N>       Max fee multiplier ceiling passed to SDK (default: 110)
     --via <offer|auto|force> Channel open mode (default: offer)
     --min-offers <N>         Min simultaneous offers on miner (default: 2)
-    --min-reliability <pct>  Min on-chain settled reliability % (default: 55)
+    --min-reliability <pct>  Min all-time on-chain settled reliability % (default: 55)
+    --min-live-winrate <pct> Min live recent-100-channel settlement rate % (default: 55; 0 to disable)
     --max-duration <sec>     Channel max duration in seconds (default: 900)
     --max-tokens <N>         Max completion tokens (default: 1024)
     --skip-proof             Fallback to /health probe instead of /session/info-proof
@@ -3706,7 +3842,8 @@ Commands:
     --max-attempts <N>       Max 503 retries per run (default: 45)
   reclaim [--send]           Sweep expired open/pendingAck/settling channels across all wallets (DRY RUN without --send)
     --channel <0x...>        Reclaim a single channel ID
-    --force                  Bypass fee-vs-escrow guard
+    --max-reclaim-mult <N>   Defer small escrows (<4x fee or <3 FLOP net) when fee multiplier > N (default: 45)
+    --force                  Bypass fee-vs-escrow and high-gas deferral guards
     --anyway                 Bypass NOT_DUE block deadline guard
   cycle [--send]             Run reclaim, then spend, then claim if a channel settled PAID
 Global flags:
