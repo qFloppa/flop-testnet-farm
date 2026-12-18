@@ -4,7 +4,10 @@
 !.env.example
 key.json
 *key*.json
+[0-9]*.json
 imported.json
+proxies.txt
+proxies.json
 
 # Runtime state, locks, and logs
 state/
