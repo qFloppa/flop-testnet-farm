@@ -9,7 +9,7 @@
  * Usage:
  *   node flop-farm.cjs audit [--keystore /home/ubuntu/flop-testnet-farm/key.json] [--keystores k1,k2,k3]
  *   node flop-farm.cjs spend [--send] [--min-escrow 1.0] [--max-escrow 2.0] [--quiet]
- *   node flop-farm.cjs claim [--send] [--max-attempts 45] [--quiet]
+ *   node flop-farm.cjs claim [--send] [--no-rotation] [--max-attempts 45] [--quiet]
  *   node flop-farm.cjs cycle [--send] [--quiet]
  *
  * Environment:
@@ -1379,7 +1379,7 @@ function tryReadKeystoreAddress(filePath) {
   return null;
 }
 
-function resolveWalletPaths(args = {}) {
+function resolveWalletPaths(args = {}, { envWalletOnly = false } = {}) {
   const dedupeWallets = (candidates) => {
     const out = [];
     const seenPath = new Set();
@@ -1399,6 +1399,16 @@ function resolveWalletPaths(args = {}) {
 
   if (args.keystore && !args.keystores) {
     return { paths: dedupeWallets([args.keystore]), explicitSingle: true };
+  }
+
+  if (envWalletOnly) {
+    const envKeystore = (process.env.FLOP_KEYSTORE || '').trim();
+    const fallbackFirst = (process.env.FLOP_KEYSTORES || '')
+      .split(',')
+      .map((s) => s.trim())
+      .find(Boolean);
+    const chosen = envKeystore || fallbackFirst || path.join(BASE_DIR, 'key.json');
+    return { paths: dedupeWallets([chosen]), explicitSingle: true };
   }
 
   const listSpec = typeof args.keystores === 'string'
@@ -3605,7 +3615,8 @@ async function cmdClaim(args) {
   const quiet = Boolean(args.quiet);
   const smart = Boolean(args.smart);
   const ignoreIpCap = Boolean(args['ignore-ip-cap']);
-  const { paths: walletPaths, explicitSingle } = resolveWalletPaths(args);
+  const noRotation = Boolean(args['no-rotation']);
+  const { paths: walletPaths, explicitSingle } = resolveWalletPaths(args, { envWalletOnly: noRotation });
   const proxyMap = resolveWalletProxies(walletPaths, args);
   const passwordEnv = args['password-env'] || 'FLOP_KEY_PASSWORD';
   const maxAttempts = Number(args['max-attempts'] ?? 45);
@@ -4787,6 +4798,7 @@ Commands:
     --smart                  Smart mode (auto-hurries when proxy pool >= 2 IPs; pass --batch to hold for larger batches)
     --hurry                  Always claim immediately after any qualifying PAID spend
     --batch                  Force smart batching even when using a proxy pool
+    --no-rotation            Only claim for the wallet loaded from .env (FLOP_KEYSTORE), disabling wallet rotation
     --single-wallet          Stop after claiming the first eligible wallet instead of sweeping all eligible wallets
     --no-free-proxies        Disable proxifly + proxyscrape Tier-2 free proxy fallback
     --ignore-ip-cap          Bypass local per-IP 24h grant cap and local proxy cooldown checks

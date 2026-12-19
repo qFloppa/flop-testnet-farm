@@ -37,6 +37,7 @@ node flop-farm.cjs spend --send
 # 3. Async Faucet Claim — DRY RUN / LIVE / SMART
 node flop-farm.cjs claim --smart
 node flop-farm.cjs claim --send --smart
+node flop-farm.cjs claim --send --no-rotation   # Only claim for FLOP_KEYSTORE from .env (no wallet rotation)
 
 # 4. Escrow Reclaim — DRY RUN / LIVE
 node flop-farm.cjs reclaim
