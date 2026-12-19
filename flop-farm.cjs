@@ -1039,8 +1039,12 @@ function isStrictStarterCandidate(c) {
   if (!c.directOffer || !c.directOffer.offer || !c.directOffer.minerSignature) return false;
   // Require transparent capacity telemetry (excludes blind-capacity directories that cannot report slots/in_progress)
   if (c.inProgress === null && c.slots === null) return false;
-  if (c.inProgress !== null && c.inProgress > 5) return false;
-  if (c.slots !== null && c.slots < 5) return false;
+  // Multi-GPU clusters can have high inProgress while still having plenty of free slots; only cap inProgress when slots is unknown
+  if (c.slots !== null) {
+    if (c.slots < 5) return false;
+  } else if (c.inProgress !== null && c.inProgress > 5) {
+    return false;
+  }
   // Require recent paid settlement proof
   if (c.ageMin === null || c.ageMin > 15.0) return false;
   // Require high recent or all-time reliability (liveWinPct already penalizes staleLocked in denominator)
@@ -3297,20 +3301,34 @@ async function cmdSpend(args) {
     }
 
     // Assign distinct primary miners to each wallet in the parallel batch so concurrent wallets NEVER race the same miner.
-    // Starter/fragile wallets (<8 FLOP or 0 PAID) require strict high-confidence miners and serialize (1 starter per batch).
+    // Parallel starters are allowed by default now that escrows are capped at 0.50-1.50 FLOP (pass --serialize-starters to revert).
+    // Fragile wallets prefer strict high-confidence miners first, then fall back to 10-gate direct-offer miners unless --strict-starter-gate is set.
     const claimedPrimaryMiners = new Set();
     const walletPlans = [];
     let starterInBatch = false;
-    const allowParallelStarters = Boolean(args['allow-parallel-starters']);
+    const allowParallelStarters = !Boolean(args['serialize-starters']);
+    const strictStarterGate = Boolean(args['strict-starter-gate']);
     for (const ev of selectedEvals) {
       if (ev.isFragile && starterInBatch && !allowParallelStarters) continue;
-      const pool = ev.isFragile
-        ? disc.candidates.filter((c) => c.escrow <= ev.targetEscrow && isStrictStarterCandidate(c))
-        : disc.candidates.filter((c) => c.escrow <= ev.targetEscrow);
+      const affordable = disc.candidates.filter((c) => c.escrow <= ev.targetEscrow);
+      let pool = affordable;
+      if (ev.isFragile) {
+        const strictPool = affordable.filter((c) => isStrictStarterCandidate(c));
+        if (strictStarterGate) {
+          pool = strictPool;
+        } else {
+          // Prefer strict candidates first, then other direct-offer candidates, then remaining 10-gate candidates
+          const strictSet = new Set(strictPool.map((c) => c.miner));
+          const directFallback = affordable.filter((c) => !strictSet.has(c.miner) && c.directOffer?.offer && c.directOffer?.minerSignature);
+          const directSet = new Set(directFallback.map((c) => c.miner));
+          const otherFallback = affordable.filter((c) => !strictSet.has(c.miner) && !directSet.has(c.miner));
+          pool = [...strictPool, ...directFallback, ...otherFallback];
+        }
+      }
       const distinctFirst = pool.filter((c) => !claimedPrimaryMiners.has(c.miner));
       if (!distinctFirst.length) {
         if (ev.isFragile && (!quiet || !send)) {
-          console.log(`[STARTER GATE] Skipping ${ev.cand.label} (${ev.state.balanceFlop.toFixed(2)} FLOP): no high-confidence miner (direct-offer + transparent capacity + live>=75%/rel>=65%) available right now.`);
+          console.log(`[STARTER GATE] Skipping ${ev.cand.label} (${ev.state.balanceFlop.toFixed(2)} FLOP): no eligible miner available right now.`);
         }
         continue;
       }
@@ -4761,6 +4779,8 @@ Commands:
     --max-duration <sec>     Channel max duration in seconds for force/auto open (default: 10800)
     --max-tokens <N>         Max completion tokens per turn (default: 1024)
     --skip-proof             Fallback to /health probe instead of /session/info-proof
+    --serialize-starters     Limit fragile/starter wallets (<8 FLOP or 0 PAID) to 1 per parallel batch
+    --strict-starter-gate    Hard-skip fragile/starter wallets unless a strict starter miner matches
     --ignore-cooldown        Bypass 30m channel age gate (not recommended)
     --no-auto-claim          Skip immediate detached faucet claim after a PAID spend
   claim [--send]             Direct async faucet refill sweep with saved nonce, receipt polling & proxy failover (DRY RUN without --send)
