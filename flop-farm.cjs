@@ -261,6 +261,8 @@ const FAUCET_HEADERS = {
 const BASE_OPEN_FEE_FLOP = 0.0121;
 const BASE_TIMEOUT_FEE_FLOP = 0.0136;
 const EXISTENTIAL_DEPOSIT_FLOP = 0.01;
+const BOOTSTRAP_BALANCE_FLOP = 16.0;
+const HARVEST_TARGET_GROSS_FLOP = 17.0;
 const DEFAULT_PROMPTS = [
   'Explain how a write-ahead log survives a crash between fsync and checkpoint commit, with the recovery steps in order.',
   'Compare optimistic and pessimistic concurrency control for a ledger that must stay consistent across three regions.',
@@ -851,6 +853,102 @@ function pickSpareProxy({ address, proxyMap, allState, ipGrantsPerDay = 3, nowMs
   if (anyFree.length) return anyFree[0];
 
   return null;
+}
+
+function hasAvailableClaimProxy({ address, proxyMap, allState, directExitIp = null, ipGrantsPerDay = 3, nowMs = Date.now(), ignoreIpCap = false }) {
+  if (ignoreIpCap) return true;
+  const proxyUrl = proxyMap?.get(address) || null;
+  const proxyKey = proxyBucketKey(proxyUrl, directExitIp);
+  const ipGrants = getProxyIpGrants(allState, proxyKey, nowMs);
+  const coolUntil = getProxyCooldownUntil(allState, proxyKey);
+  if ((!coolUntil || nowMs >= coolUntil) && ipGrants.length < ipGrantsPerDay) {
+    return true;
+  }
+  const spare = pickSpareProxy({
+    address,
+    proxyMap,
+    allState,
+    ipGrantsPerDay,
+    nowMs,
+    excludeKeys: new Set([proxyKey]),
+  });
+  return Boolean(spare);
+}
+
+function evaluateClaimDecision({
+  balanceFlop,
+  balOk = true,
+  unclaimed,
+  walletRemaining24h = null,
+  walletCap24h = 100,
+  refillMult = 2,
+  minRefillSpend = 0.425,
+  hoursSinceLast = 999,
+  forceHurry = false,
+  forceBatch = false,
+}) {
+  const gross = Number(unclaimed?.grossFlop || 0);
+  const minerPaid = Number(unclaimed?.minerPaidFlop || 0);
+  if (minerPaid < minRefillSpend) {
+    return {
+      eligible: false,
+      shouldClaimNow: false,
+      isBootstrap: balanceFlop < BOOTSTRAP_BALANCE_FLOP || !balOk,
+      fillsDailyCap: false,
+      targetGross: HARVEST_TARGET_GROSS_FLOP,
+      estRefillFlop: 0,
+    };
+  }
+  const mult = Math.max(1, Number(refillMult || 2));
+  const remCap = walletRemaining24h !== null && Number.isFinite(walletRemaining24h) ? Math.max(0, walletRemaining24h) : walletCap24h;
+  const estRefillFlop = Math.min(remCap, Math.floor(gross * mult));
+  const fillsDailyCap = walletRemaining24h !== null && (gross * mult) >= walletRemaining24h;
+  const isBootstrap = balanceFlop < BOOTSTRAP_BALANCE_FLOP || !balOk;
+  const targetGross = Number(Math.max(5.0, Math.min(HARVEST_TARGET_GROSS_FLOP, remCap / mult)).toFixed(2));
+  const enoughBatched = gross >= targetGross;
+  const timeFallback = hoursSinceLast >= 6.0;
+
+  let shouldClaimNow;
+  if (forceHurry) {
+    shouldClaimNow = true;
+  } else if (forceBatch) {
+    shouldClaimNow = fillsDailyCap || !balOk || balanceFlop < 4.0 || enoughBatched || timeFallback;
+  } else {
+    // Two-phase default:
+    // - Bootstrap (<16 FLOP or unable to spend): claim immediately to compound balance up quickly
+    // - Harvest (>=16 FLOP): batch PAID spends up to ~17 FLOP gross (~34 FLOP/claim => 100/100 in 3 IP slots)
+    shouldClaimNow = fillsDailyCap || isBootstrap || enoughBatched || timeFallback;
+  }
+
+  return {
+    eligible: true,
+    shouldClaimNow,
+    isBootstrap,
+    fillsDailyCap,
+    targetGross,
+    estRefillFlop,
+  };
+}
+
+function isStrictStarterCandidate(c) {
+  if (!c) return false;
+  // Require a freshly minted private /session/offer (proves live capacity right now, avoids MinerCapacityFullyReserved)
+  if (!c.directOffer || !c.directOffer.offer || !c.directOffer.minerSignature) return false;
+  // Require transparent capacity telemetry (excludes blind-capacity directories that cannot report slots/in_progress)
+  if (c.inProgress === null && c.slots === null) return false;
+  if (c.inProgress !== null && c.inProgress > 5) return false;
+  if (c.slots !== null && c.slots < 5) return false;
+  // Require recent paid settlement proof
+  if (c.ageMin === null || c.ageMin > 15.0) return false;
+  // Require high recent or all-time reliability (liveWinPct already penalizes staleLocked in denominator)
+  if (c.liveResolved >= 5 && c.liveWinPct !== null) {
+    if (c.liveWinPct < 75.0) return false;
+    const maxStale = Math.max(3, Math.floor(c.liveResolved * 0.15));
+    if ((c.liveStaleLocked || 0) > maxStale) return false;
+  } else if (c.ratio < 65.0) {
+    return false;
+  }
+  return true;
 }
 
 function escapeCurlCfg(val) {
@@ -1818,10 +1916,29 @@ async function cmdAudit(args) {
       ? `${results[activeIdx].out.wallet.label} (${results[activeIdx].out.wallet.address}${activeIdx > 0 ? `, stage=${activeStage}` : ', primary'})`
       : 'NONE (all wallets 24h capped)';
     console.log(`Rotation:  Active=${activeDesc} | Order: ${summaryParts.join(' -> ')}`);
+    const auditNowMs = Date.now();
+    const manualQueue = [];
     results.forEach((r, idx) => {
       console.log(`--- Wallet ${idx + 1}/${results.length}: ${r.out.wallet.label} [${r.out.rotationStatus}] ---`);
       printWalletAudit(r, r.out.rotationStatus);
+      if (!r.out.faucetCapped && r.out.unclaimedSinceGrant.eligibleForRefill) {
+        const localOk = hasAvailableClaimProxy({
+          address: r.out.wallet.address,
+          proxyMap,
+          allState: claimState,
+          directExitIp,
+          ipGrantsPerDay: r.ipGrantsPerDay,
+          nowMs: auditNowMs,
+        });
+        if (!localOk) {
+          const est = Math.min(r.walletRemaining24h ?? r.walletCap24h, Math.floor(r.unclaimed.grossFlop * Number(r.out.faucet.refillSpendMultiplier || 2)));
+          manualQueue.push(`${r.out.wallet.label}(${r.out.wallet.address}, unclaimed=${r.unclaimed.grossFlop.toFixed(2)}F, ~+${est}F)`);
+        }
+      }
     });
+    if (manualQueue.length > 0) {
+      console.log(`[MANUAL CLAIM NEEDED] No local proxy IP for: ${manualQueue.join(' | ')}`);
+    }
   }
   return multiOut;
 }
@@ -1988,7 +2105,7 @@ async function discoverCandidates({
     for (const r of evaluated) if (r) results.push(r);
   }
 
-  // Sort: highest live settlement winrate tier (10% buckets) -> highest all-time reliability tier (5% buckets) -> larger model -> lowest in_progress -> most slots -> cheapest floor
+  // Sort: highest live settlement winrate tier (10% buckets) -> highest all-time reliability tier (5% buckets) -> transparent capacity -> larger model -> lowest in_progress -> most slots -> cheapest floor
   results.sort((a, b) => {
     const aLive = a.liveResolved >= 5 && a.liveWinPct !== null ? Math.floor(a.liveWinPct / 10) : Math.floor(a.ratio / 10);
     const bLive = b.liveResolved >= 5 && b.liveWinPct !== null ? Math.floor(b.liveWinPct / 10) : Math.floor(b.ratio / 10);
@@ -1996,14 +2113,17 @@ async function discoverCandidates({
     const aTier = Math.floor(a.ratio / 5);
     const bTier = Math.floor(b.ratio / 5);
     if (bTier !== aTier) return bTier - aTier;
+    const aKnownCap = (a.inProgress !== null || a.slots !== null) ? 1 : 0;
+    const bKnownCap = (b.inProgress !== null || b.slots !== null) ? 1 : 0;
+    if (bKnownCap !== aKnownCap) return bKnownCap - aKnownCap;
     const aSize = modelSizeRank(a.slug);
     const bSize = modelSizeRank(b.slug);
     if (aSize !== bSize) return aSize - bSize;
-    const aInProg = a.inProgress ?? 5;
-    const bInProg = b.inProgress ?? 5;
+    const aInProg = a.inProgress ?? 10;
+    const bInProg = b.inProgress ?? 10;
     if (aInProg !== bInProg) return aInProg - bInProg;
-    const aSlots = a.slots ?? 5;
-    const bSlots = b.slots ?? 5;
+    const aSlots = a.slots ?? 0;
+    const bSlots = b.slots ?? 0;
     if (bSlots !== aSlots) return bSlots - aSlots;
     const aLiveRaw = a.liveWinPct ?? a.ratio;
     const bLiveRaw = b.liveWinPct ?? b.ratio;
@@ -2284,18 +2404,42 @@ async function cmdSpend(args) {
     const gasBuffer = args['gas-buffer'] !== undefined
       ? Number(args['gas-buffer'])
       : Number(Math.max(2.0, estOpenFee + minPostOpenReserve).toFixed(2));
+    // Starter-safe reserve for fresh 5 FLOP wallets at high gas: preserves >= 1.15x timeout fee + ED (~1.66 FLOP at 100x)
+    // so a 5.00 FLOP starter can spend ~2.13 FLOP (+4 FLOP refill on PAID) without ever becoming gas-deadlocked if LOCKED.
+    const starterGasBuffer = args['gas-buffer'] !== undefined
+      ? Number(args['gas-buffer'])
+      : Number(Math.max(2.0, estOpenFee + Math.max(1.0, estTimeoutFee * 1.15 + 0.10)).toFixed(2));
     const highGas = feeMult !== null && feeMult > 25.0;
     const explicitEscrow = args.escrow !== undefined ? Number(args.escrow) : null;
     // High-gas sizing: require >= 3.0 FLOP when affordable, allow >= 2.1 FLOP only if post-open reserve stays >= ~2.0 FLOP
     const preferredMinEscrow = args['min-escrow'] !== undefined ? Number(args['min-escrow']) : (highGas ? 3.0 : 1.0);
     const minEscrow = args['min-escrow'] !== undefined ? Number(args['min-escrow']) : (highGas ? 2.1 : 1.0);
+    const starterMinEscrow = args['min-escrow'] !== undefined ? Number(args['min-escrow']) : (highGas ? 2.0 : 1.0);
     const maxEscrow = args['max-escrow'] !== undefined ? Number(args['max-escrow']) : 25.0;
 
     const computeSizing = (state) => {
-      const maxAffordable = Math.max(0, state.balanceFlop - gasBuffer);
+      const normalMaxAffordable = Math.max(0, state.balanceFlop - gasBuffer);
+      let usedGasBuffer = gasBuffer;
+      let maxAffordable = normalMaxAffordable;
+      let usedMinEscrow = minEscrow;
+      let isStarterSizing = false;
+
+      // Allow clean (0 locked) starter/low-balance wallets to bootstrap using starterGasBuffer
+      if (normalMaxAffordable < minEscrow && state.lockedEscrowFlop === 0 && explicitEscrow === null) {
+        const starterAffordable = Math.max(0, state.balanceFlop - starterGasBuffer);
+        if (starterAffordable >= starterMinEscrow) {
+          usedGasBuffer = starterGasBuffer;
+          maxAffordable = starterAffordable;
+          usedMinEscrow = starterMinEscrow;
+          isStarterSizing = true;
+        }
+      }
+
       let targetEscrow;
       if (explicitEscrow !== null) {
         targetEscrow = Math.min(maxAffordable, explicitEscrow);
+      } else if (isStarterSizing) {
+        targetEscrow = Math.min(maxAffordable, Math.min(maxEscrow, 2.20));
       } else if (args['min-escrow'] !== undefined || args['max-escrow'] !== undefined) {
         targetEscrow = Math.min(maxAffordable, maxEscrow);
       } else {
@@ -2303,14 +2447,16 @@ async function cmdSpend(args) {
         targetEscrow = Math.min(maxAffordable, Math.min(maxEscrow, Math.max(preferredMinEscrow, halfBal)));
       }
       targetEscrow = Number(targetEscrow.toFixed(2));
-      return { maxAffordable, targetEscrow };
+      const isFragile = isStarterSizing || state.paid === 0 || state.balanceFlop < 8.0;
+      return { maxAffordable, targetEscrow, usedGasBuffer, usedMinEscrow, isStarterSizing, isFragile };
     };
 
     const primaryAddress = loadWalletAddress(walletPaths[0]);
     const secondaryPaths = walletPaths.slice(1);
     let selectedEvals = [];
     let rotationNote = '';
-    let hasAnyAwaitingClaim = false;
+    let hasAnyClaimableLocally = false;
+    let manualClaimNeeded = [];
 
     if (explicitSingle) {
       const kp = walletPaths[0];
@@ -2322,8 +2468,10 @@ async function cmdSpend(args) {
         state: st,
         ...sizing,
         g10: isGate10Pass(st, ignoreCooldown),
-        balOk: sizing.targetEscrow >= minEscrow,
+        balOk: sizing.targetEscrow >= sizing.usedMinEscrow,
         awaitingClaim: false,
+        claimDecision: null,
+        hasLocalProxy: true,
         isPrimary: true,
       }];
     } else {
@@ -2340,6 +2488,11 @@ async function cmdSpend(args) {
 
       const claimState = readJsonSafe(CLAIM_STATE_FILE, {});
       const nowMs = Date.now();
+      const ipGrantsPerDay = Number(sel.limits?.faucet?.perClient?.ipGrantsPerDay ?? 3);
+      const refillMult = Number(sel.limits?.faucet?.agent?.refillSpendMultiplier ?? 2);
+      const minRefillSpend = Number(sel.limits?.faucet?.agent?.minimumRefillSpendFlop ?? 0.425);
+      const needsDirectIp = walletPaths.some((kp) => !proxyMap.get(loadWalletAddress(kp)));
+      const directExitIp = needsDirectIp ? await detectDirectExitIp().catch(() => null) : null;
       const orderedCandidates = [
         ...(!sel.primary.capped ? [{ ...sel.primary, isPrimary: true }] : []),
         ...sel.secondaryOrdered.filter((w) => !w.capped).map((w) => ({ ...w, isPrimary: false })),
@@ -2349,18 +2502,54 @@ async function cmdSpend(args) {
         const st = await fetchAccountState(cand.address);
         const sizing = computeSizing(st);
         const g10 = isGate10Pass(st, ignoreCooldown);
-        const balOk = sizing.targetEscrow >= minEscrow;
+        const balOk = sizing.targetEscrow >= sizing.usedMinEscrow;
         const wClaimSt = claimState[cand.address] || {};
         const localLastMs = wClaimSt.lastSuccessAt ? Date.parse(wClaimSt.lastSuccessAt) : 0;
         const chainLastMs = cand.onChainGrants?.lastGrantAt ? Date.parse(cand.onChainGrants.lastGrantAt) : 0;
         const effMs = Math.max(localLastMs, chainLastMs);
         const effIso = effMs > 0 ? new Date(effMs).toISOString() : null;
+        const hoursSinceLast = effMs > 0 ? (nowMs - effMs) / 3600000 : 999;
         const unclaimed = computeUnclaimedSpend(st.channels, effIso);
         const wCool = wClaimSt.rateLimitedUntil && nowMs < wClaimSt.rateLimitedUntil;
         const globalCool = claimState._globalCooldownUntil && nowMs < claimState._globalCooldownUntil;
-        const awaitingClaim = unclaimed.minerPaidFlop >= 0.425 && !wCool && !globalCool;
-        if (awaitingClaim) hasAnyAwaitingClaim = true;
-        return { cand, state: st, ...sizing, g10, balOk, awaitingClaim, unclaimed, isPrimary: cand.isPrimary };
+        const walletRemaining24h = cand.onChainGrants ? Math.max(0, sel.walletCap24h - cand.onChainGrants.total24hFlop) : null;
+        const claimDecision = evaluateClaimDecision({
+          balanceFlop: st.balanceFlop,
+          balOk,
+          unclaimed,
+          walletRemaining24h,
+          walletCap24h: sel.walletCap24h,
+          refillMult,
+          minRefillSpend,
+          hoursSinceLast,
+          forceHurry: Boolean(args.hurry),
+          forceBatch: Boolean(args.batch),
+        });
+        const hasLocalProxy = hasAvailableClaimProxy({
+          address: cand.address,
+          proxyMap,
+          allState: claimState,
+          directExitIp,
+          ipGrantsPerDay,
+          nowMs,
+        });
+        // Pause spend ONLY when a claim is due right now AND we have a local proxy IP to claim it.
+        // If batching in harvest phase (>=16 FLOP) or out of local proxy IPs (user will claim from another machine),
+        // keep spending to maximize daily inference volume and stack unclaimed spend!
+        const claimableLocally = claimDecision.shouldClaimNow && !wCool && !globalCool && hasLocalProxy;
+        const awaitingClaim = claimableLocally;
+        if (claimableLocally) hasAnyClaimableLocally = true;
+        if (claimDecision.shouldClaimNow && !wCool && !globalCool && !hasLocalProxy) {
+          manualClaimNeeded.push({
+            label: cand.label,
+            address: cand.address,
+            grossFlop: unclaimed.grossFlop,
+            estRefillFlop: claimDecision.estRefillFlop,
+            used24h: cand.onChainGrants?.total24hFlop ?? null,
+            cap24h: sel.walletCap24h,
+          });
+        }
+        return { cand, state: st, ...sizing, g10, balOk, awaitingClaim, claimDecision, hasLocalProxy, unclaimed, isPrimary: cand.isPrimary };
       });
 
       const readyToSpend = evals.filter((ev) => ev.g10 && ev.balOk && !ev.awaitingClaim);
@@ -2368,11 +2557,19 @@ async function cmdSpend(args) {
         .filter((ev) => !(ev.g10 && ev.balOk && !ev.awaitingClaim))
         .map((ev) => `${ev.cand.label}(${ev.awaitingClaim ? 'awaiting_claim' : (!ev.g10 ? 'gate10' : 'low_bal')})`);
 
+      if (manualClaimNeeded.length > 0) {
+        for (const m of manualClaimNeeded) {
+          const capStr = m.used24h !== null ? `${m.used24h}/${m.cap24h}` : 'N/A';
+          console.log(`[MANUAL CLAIM NEEDED] ${m.label} (${m.address}): unclaimed=${m.grossFlop.toFixed(2)} FLOP (~+${m.estRefillFlop} FLOP, 24h=${capStr}) — no local proxy IP available; claim from another machine.`);
+        }
+      }
+
       if (readyToSpend.length > 0) {
         selectedEvals = readyToSpend.slice(0, parallelLimit);
         const pickedDesc = selectedEvals.map((ev) => {
           const cap = ev.cand.onChainGrants ? `${ev.cand.onChainGrants.total24hFlop}/${sel.walletCap24h}` : 'N/A';
-          return `${ev.cand.label}(${ev.state.balanceFlop.toFixed(2)}F->${ev.targetEscrow.toFixed(2)}F,24h=${cap})`;
+          const tag = ev.isStarterSizing ? ',starter' : (ev.claimDecision?.eligible && !ev.claimDecision?.shouldClaimNow ? ',batching' : '');
+          return `${ev.cand.label}(${ev.state.balanceFlop.toFixed(2)}F->${ev.targetEscrow.toFixed(2)}F,24h=${cap}${tag})`;
         }).join(', ');
         const skipDesc = skippedReasons.length ? ` | skipped: ${skippedReasons.join(', ')}` : '';
         const primaryDesc = sel.primary.capped
@@ -2381,15 +2578,28 @@ async function cmdSpend(args) {
         rotationNote = `Rotation [parallel=${selectedEvals.length}/${parallelLimit}]: selected ${pickedDesc}${skipDesc}${primaryDesc}`;
         if (!quiet || !send) console.log(rotationNote);
       } else {
-        // Trigger claim if any wallet is waiting on a refill, and report why nothing could spend
-        if (hasAnyAwaitingClaim && send && !args['no-auto-claim']) {
-          const cronScript = path.join(BASE_DIR, 'cron-run.sh');
-          if (fs.existsSync(cronScript)) {
+        // Trigger claim if any wallet is waiting on a local refill, and report why nothing could spend
+        if (hasAnyClaimableLocally && send && !args['no-auto-claim']) {
+          if (process.env.FOREGROUND === '1') {
+            console.log('[HURRY] Running inline smart faucet claim for wallets awaiting local refill...');
             try {
-              const trigger = spawn(cronScript, ['claim', '--send', '--smart', '--quiet'], { detached: true, stdio: 'ignore' });
-              trigger.unref();
-              console.log('[HURRY] Triggered faucet claim for wallets awaiting refill.');
-            } catch {}
+              await cmdClaim({ send: true, smart: true, quiet: false, 'max-attempts': 6 });
+            } catch (e) {
+              console.log(`[HURRY] Inline claim skipped: ${String(e?.message || e).slice(0, 140)}`);
+            }
+          } else {
+            const cronScript = path.join(BASE_DIR, 'cron-run.sh');
+            if (fs.existsSync(cronScript)) {
+              try {
+                const trigger = spawn(cronScript, ['claim', '--send', '--smart', '--quiet'], {
+                  detached: true,
+                  stdio: 'ignore',
+                  env: { ...process.env, FOREGROUND: '0' },
+                });
+                trigger.unref();
+                console.log('[HURRY] Triggered faucet claim for wallets awaiting refill.');
+              } catch {}
+            }
           }
         }
         const awaiting = evals.find((ev) => ev.awaitingClaim);
@@ -2410,7 +2620,7 @@ async function cmdSpend(args) {
       return { ok: false, blocked: 'gate10', wallet: firstEv.cand.label, address: firstEv.cand.address, msg };
     }
     if (!firstEv.balOk) {
-      const msg = `Insufficient balance on ${firstEv.cand.label} (${firstEv.state.balanceFlop.toFixed(4)} FLOP) for target escrow >= ${minEscrow} FLOP + ${gasBuffer} FLOP gas buffer (feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x).`;
+      const msg = `Insufficient balance on ${firstEv.cand.label} (${firstEv.state.balanceFlop.toFixed(4)} FLOP) for target escrow >= ${firstEv.usedMinEscrow} FLOP + ${firstEv.usedGasBuffer} FLOP gas buffer (feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x).`;
       if (!quiet) console.log(msg);
       return { ok: false, blocked: 'balance', wallet: firstEv.cand.label, address: firstEv.cand.address, msg };
     }
@@ -2434,14 +2644,15 @@ async function cmdSpend(args) {
         const ev = selectedEvals[0];
         const wp = proxyMap.get(ev.cand.address) || null;
         console.log(`Wallet: ${ev.cand.address} (${ev.cand.label}, proxy=${redactProxyUrl(wp)}${wp ? `/${proxyScope}` : ''}) | Balance: ${ev.state.balanceFlop.toFixed(6)} FLOP | Locked: ${ev.state.lockedEscrowFlop.toFixed(2)} FLOP | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x)`);
-        console.log(`Sizing: targetEscrow=${ev.targetEscrow.toFixed(2)} FLOP | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minRel=${minReliability}% | minLive=${minLiveWinrate}%`);
+        console.log(`Sizing: targetEscrow=${ev.targetEscrow.toFixed(2)} FLOP | gasBuffer=${ev.usedGasBuffer.toFixed(2)} FLOP${ev.isStarterSizing ? ' (starter-safe)' : ''}${ev.isFragile ? ' [strict-miner-gate]' : ''} | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minRel=${minReliability}% | minLive=${minLiveWinrate}%`);
       } else {
-        console.log(`Batch: ${selectedEvals.length} wallets | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x) | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minLive=${minLiveWinrate}%`);
+        console.log(`Batch: ${selectedEvals.length} wallets | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x) | gasBuffer=${gasBuffer.toFixed(2)} FLOP (starter=${starterGasBuffer.toFixed(2)}) | via=${via} | duration=${maxDuration}s | tokens=${maxTokens} | minLive=${minLiveWinrate}%`);
       }
       console.log(`Discovery: ${disc.totalDiscovered} unique (${dirSummary}) -> ${disc.passedPre} passed G1-5 -> ${disc.candidates.length} passed ALL GATES (offer floor <= ${maxBatchEscrow.toFixed(2)} FLOP)`);
       for (const c of disc.candidates.slice(0, 10)) {
         const liveStr = c.liveWinPct !== null ? `${c.liveWinPct.toFixed(0)}%(${c.livePaid}/${c.liveResolved})` : 'N/A';
-        console.log(`  ${c.name.padEnd(20)} | ${c.miner} | ${c.slug.padEnd(20)} | floor=${c.escrow.toFixed(2)} (x${c.offerCount}) | rel=${c.ratio.toFixed(1)}% | live=${liveStr.padEnd(12)} | slots=${c.slots ?? '?'} | in_prog=${c.inProgress ?? '?'} | age=${c.ageMin.toFixed(1)}m | ${c.probe}`);
+        const strictTag = isStrictStarterCandidate(c) ? ' [STARTER-OK]' : '';
+        console.log(`  ${c.name.padEnd(20)} | ${c.miner} | ${c.slug.padEnd(20)} | floor=${c.escrow.toFixed(2)} (x${c.offerCount}) | rel=${c.ratio.toFixed(1)}% | live=${liveStr.padEnd(12)} | slots=${c.slots ?? '?'} | in_prog=${c.inProgress ?? '?'} | age=${c.ageMin.toFixed(1)}m | ${c.probe}${strictTag}`);
       }
     }
 
@@ -2450,20 +2661,32 @@ async function cmdSpend(args) {
       return { ok: false, blocked: 'no_candidates', wallet: firstEv.cand.label, address: firstEv.cand.address };
     }
 
-    // Assign distinct primary miners to each wallet in the parallel batch so concurrent wallets NEVER race the same miner
+    // Assign distinct primary miners to each wallet in the parallel batch so concurrent wallets NEVER race the same miner.
+    // Starter/fragile wallets (<8 FLOP or 0 PAID) require strict high-confidence miners and serialize (1 starter per batch).
     const claimedPrimaryMiners = new Set();
     const walletPlans = [];
+    let starterInBatch = false;
+    const allowParallelStarters = Boolean(args['allow-parallel-starters']);
     for (const ev of selectedEvals) {
-      const affordable = disc.candidates.filter((c) => c.escrow <= ev.targetEscrow);
-      const distinctFirst = affordable.filter((c) => !claimedPrimaryMiners.has(c.miner));
-      if (!distinctFirst.length) continue;
+      if (ev.isFragile && starterInBatch && !allowParallelStarters) continue;
+      const pool = ev.isFragile
+        ? disc.candidates.filter((c) => c.escrow <= ev.targetEscrow && isStrictStarterCandidate(c))
+        : disc.candidates.filter((c) => c.escrow <= ev.targetEscrow);
+      const distinctFirst = pool.filter((c) => !claimedPrimaryMiners.has(c.miner));
+      if (!distinctFirst.length) {
+        if (ev.isFragile && (!quiet || !send)) {
+          console.log(`[STARTER GATE] Skipping ${ev.cand.label} (${ev.state.balanceFlop.toFixed(2)} FLOP): no high-confidence miner (direct-offer + transparent capacity + live>=75%/rel>=65%) available right now.`);
+        }
+        continue;
+      }
       const shortlist = distinctFirst.slice(0, maxTry);
       claimedPrimaryMiners.add(shortlist[0].miner);
+      if (ev.isFragile) starterInBatch = true;
       walletPlans.push({ ev, shortlist });
     }
 
     if (!walletPlans.length) {
-      if (!quiet) console.log('No candidates matched wallet escrow floors. Silence is correct.');
+      if (!quiet) console.log('No candidates matched wallet escrow floors / starter safety gate. Silence is correct.');
       return { ok: false, blocked: 'no_candidates', wallet: firstEv.cand.label, address: firstEv.cand.address };
     }
 
@@ -2637,20 +2860,32 @@ async function cmdSpend(args) {
       }
     }
 
-    // Hurry mode: immediately trigger one detached claim sweep right after any PAID settlement (or if wallets were awaiting claim)
+    // Post-spend smart claim trigger: run inline under systemd (FOREGROUND=1 so systemd doesn't kill detached child!)
+    // or spawn detached with FOREGROUND=0 when invoked outside systemd.
     const anyPaid = batchResults.some((r) => r.ok);
-    if ((anyPaid || hasAnyAwaitingClaim) && !args['no-auto-claim']) {
-      const cronScript = path.join(BASE_DIR, 'cron-run.sh');
-      if (fs.existsSync(cronScript)) {
+    const shouldTriggerClaim = anyPaid || hasAnyClaimableLocally;
+    if (shouldTriggerClaim && !args['no-auto-claim']) {
+      const paidLabels = batchResults.filter((r) => r.ok).map((r) => r.wallet).join(', ');
+      if (process.env.FOREGROUND === '1') {
+        console.log(`[HURRY] Running inline smart faucet claim after PAID spend (${paidLabels || 'awaiting_claim'})...`);
         try {
-          const trigger = spawn(cronScript, ['claim', '--send', '--smart', '--quiet'], {
-            detached: true,
-            stdio: 'ignore',
-          });
-          trigger.unref();
-          const paidLabels = batchResults.filter((r) => r.ok).map((r) => r.wallet).join(', ');
-          console.log(`[HURRY] Triggered immediate multi-wallet faucet claim after PAID spend (${paidLabels || 'awaiting_claim'}).`);
-        } catch {}
+          await cmdClaim({ send: true, smart: true, quiet: false, 'max-attempts': 6 });
+        } catch (e) {
+          console.log(`[HURRY] Inline claim skipped: ${String(e?.message || e).slice(0, 140)}`);
+        }
+      } else {
+        const cronScript = path.join(BASE_DIR, 'cron-run.sh');
+        if (fs.existsSync(cronScript)) {
+          try {
+            const trigger = spawn(cronScript, ['claim', '--send', '--smart', '--quiet'], {
+              detached: true,
+              stdio: 'ignore',
+              env: { ...process.env, FOREGROUND: '0' },
+            });
+            trigger.unref();
+            console.log(`[HURRY] Triggered immediate multi-wallet faucet claim after PAID spend (${paidLabels || 'awaiting_claim'}).`);
+          } catch {}
+        }
       }
     }
 
@@ -3239,6 +3474,31 @@ async function cmdClaim(args) {
         continue;
       }
 
+      // Two-phase smart claim trigger (evaluated before proxy rotation so harvest-batching wallets don't waste proxy slots):
+      // - Bootstrap (<16 FLOP): claim immediately after any qualifying PAID spend to compound balance fast
+      // - Harvest (>=16 FLOP): batch PAID spends up to ~17 FLOP gross (~34 FLOP/claim => 100/100 in 3 IP slots)
+      const refillMult = Number(limits?.faucet?.agent?.refillSpendMultiplier ?? 2);
+      const claimDecision = evaluateClaimDecision({
+        balanceFlop: before.balanceFlop,
+        balOk: true,
+        unclaimed,
+        walletRemaining24h,
+        walletCap24h,
+        refillMult,
+        minRefillSpend,
+        hoursSinceLast,
+        forceHurry: Boolean(args.hurry),
+        forceBatch: Boolean(args.batch),
+      });
+      if (smart && !st.pendingNonce && !isStarterEligible && !claimDecision.shouldClaimNow) {
+        const msg = `[SMART SKIP] (${label}) harvest batching: bal=${before.balanceFlop.toFixed(2)} FLOP (>=${BOOTSTRAP_BALANCE_FLOP}), unclaimedGross=${unclaimed.grossFlop.toFixed(2)}/${claimDecision.targetGross.toFixed(2)} FLOP (~+${claimDecision.estRefillFlop}F), wallet24h=${onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A'}, sinceLast=${hoursSinceLast.toFixed(1)}h (<6.0h).`;
+        if (send && isActiveSecondary && rotation.stage === 'claim') {
+          writeRotationState({ activeAddress: address, activeLabel: label, stage: 'spend' });
+        }
+        skipped.push({ label, address, blocked: 'smart_batching', msg });
+        continue;
+      }
+
       let proxyUrl = proxyMap.get(address) || null;
       let proxyKey = proxyBucketKey(proxyUrl, directExitIp);
       let proxyDisp = redactProxyUrl(proxyUrl, directExitIp);
@@ -3319,7 +3579,9 @@ async function cmdClaim(args) {
       // Per-IP / per-proxy cooldown (CF 1015 / WAF / IP-level 429 on this wallet's current IP/proxy only)
       if (!ignoreIpCap && proxyCoolUntil && curNowMs < proxyCoolUntil) {
         const remMin = ((proxyCoolUntil - curNowMs) / 60000).toFixed(1);
+        const capStr = onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A';
         const msg = `Proxy/IP cooldown (${label}/${proxyDisp}) until ${new Date(proxyCoolUntil).toISOString()} (${remMin}m remaining).`;
+        console.log(`[MANUAL CLAIM NEEDED] ${label} (${address}): unclaimed=${unclaimed.grossFlop.toFixed(2)} FLOP (~+${claimDecision.estRefillFlop} FLOP, 24h=${capStr}) — all local proxies cooled (${remMin}m); claim from another machine.`);
         if (isActiveSecondary && rotation.stage === 'claim') advanceSecondaryRotation(address, label, 'proxy cooldown');
         skipped.push({ label, address, blocked: 'rate_limited', msg });
         continue;
@@ -3329,35 +3591,12 @@ async function cmdClaim(args) {
       if (!ignoreIpCap && ipGrants.length >= ipGrantsPerDay) {
         const oldest = Math.min(...ipGrants);
         const nextAt = new Date(oldest + 86400000).toISOString();
+        const capStr = onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A';
         const msg = `IP daily grant cap reached for ${label} (${proxyDisp}: ${ipGrants.length}/${ipGrantsPerDay} in last 24h). Next slot around ${nextAt}.`;
+        console.log(`[MANUAL CLAIM NEEDED] ${label} (${address}): unclaimed=${unclaimed.grossFlop.toFixed(2)} FLOP (~+${claimDecision.estRefillFlop} FLOP, 24h=${capStr}) — all local proxies at ${ipGrants.length}/${ipGrantsPerDay} daily cap (next ${nextAt}); claim from another machine.`);
         if (isActiveSecondary && rotation.stage === 'claim') advanceSecondaryRotation(address, label, 'proxy IP cap reached');
         skipped.push({ label, address, blocked: 'ip_cap', nextAt, msg });
         continue;
-      }
-
-      // Smart compounding trigger:
-      // - In hurry mode (default when proxy pool has multiple IPs, or --hurry), claim immediately after any qualifying
-      //   PAID spend so shared proxy IPs aren't eaten by someone else and each wallet races to 100/100 FLOP quickly.
-      // - Only hold back to batch spend when running on a single direct IP (no proxy pool) or when --batch is explicitly passed.
-      const hasProxyPool = (proxyMap._pool?.length || 0) + (proxyMap._freePool?.length || 0) >= 2;
-      const hurryClaim = Boolean(args.hurry) || (hasProxyPool && !args.batch);
-      if (smart && !hurryClaim && !st.pendingNonce && !isStarterEligible) {
-        const refillMult = Number(limits?.faucet?.agent?.refillSpendMultiplier ?? 2);
-        const remainingSlots = Math.max(1, ipGrantsPerDay - ipGrants.length);
-        const roomPerSlot = walletRemaining24h !== null ? (walletRemaining24h / remainingSlots) : (walletCap24h / ipGrantsPerDay);
-        const idealGrossForSlot = roomPerSlot / Math.max(1, refillMult);
-        const targetGross = Math.max(5.0, Math.min(idealGrossForSlot, Math.max(5.0, before.balanceFlop * 0.6)));
-        const lowLiquidity = before.balanceFlop < 4.0;
-        const enoughBatched = unclaimed.grossFlop >= targetGross;
-        const timeFallback = hoursSinceLast >= 7.5;
-        if (!lowLiquidity && !enoughBatched && !timeFallback) {
-          const msg = `[SMART SKIP] (${label}) bal=${before.balanceFlop.toFixed(2)} FLOP (>=4.0), unclaimedGross=${unclaimed.grossFlop.toFixed(2)}/${targetGross.toFixed(2)} FLOP, wallet24h=${onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A'}, sinceLast=${hoursSinceLast.toFixed(1)}h (<7.5h). Batching more spend before claiming.`;
-          if (send && isActiveSecondary && rotation.stage === 'claim') {
-            writeRotationState({ activeAddress: address, activeLabel: label, stage: 'spend' });
-          }
-          skipped.push({ label, address, blocked: 'smart_batching', msg });
-          continue;
-        }
       }
 
       if (idx > 0 && (!quiet || !send)) {
