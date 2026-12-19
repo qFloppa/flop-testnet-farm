@@ -34,12 +34,12 @@ export PATH="/home/ubuntu/.local/bin:/usr/local/bin:$PATH"
 LOCK_FILE="$STATE_DIR/cron-${ACTION}.lock"
 LOG_FILE="$LOG_DIR/${ACTION}-$(date -u +%Y%m%d).log"
 
-# Give claim 25m (1500s) for 503 retries, spend 22m (1320s) for 900s sessions, reclaim/audit 15m (900s)
+# Give claim 25m (1500s) for 503 retries, spend 40m (2400s) for multi-turn + allowance + cooperative close, reclaim/audit 15m (900s)
 WORKER_TIMEOUT="900s"
 if [[ "$ACTION" == "claim" ]]; then
   WORKER_TIMEOUT="1500s"
 elif [[ "$ACTION" == "spend" ]]; then
-  WORKER_TIMEOUT="1320s"
+  WORKER_TIMEOUT="2400s"
 fi
 
 # Run in foreground when invoked by systemd (FOREGROUND=1); otherwise spawn detached worker

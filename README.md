@@ -3,12 +3,12 @@
 Automated, retryable, DRY-RUN-by-default operator toolkit for FLOP Testnet inference farming and async faucet refills.
 
 ## Key Features & Findings Baked In
-1. **Multi-Directory Miner Discovery + Per-Miner Offer Join:** Aggregates and deduplicates miners across all 5 public directories (`flopmesh`, `tensormesh`, `outcrop`, `sslip`, `hayes`), then queries `mailbox.testnet.flop.network/api/session-offers?miner=<SS58>&limit=10` for on-chain reliability and live signed offers. Ranks by highest 5% reliability tier, then larger model (`32b > 14b > 8b > 4b` for higher `Gn` voucher yield).
-2. **Direct `@flop-labs/sdk` Session + Fresh Reverse-Offer Proxy:** Calls `runDirectSession` directly (bypassing the CLI's hardcoded `50x` fee ceiling via `maxFeeMultiplierRaw`) through an ephemeral local HTTP proxy (`indexerUrl`) that reverses live offers so we grab the newest offer instead of colliding on `offers[0]`. Requires `--min-offers 2` by default and falls through up to 4 candidates only on zero-cost `"No channel was submitted"` misses.
-3. **Live On-Chain Gas Gate (`--max-fee-mult`, default `110x`) + Dynamic Escrow Sizing:** Queries `transactionPayment.nextFeeMultiplier` over HTTPS JSON-RPC (~300ms). Dynamically reserves `~2.1x` open fee as a gas buffer (`0.65 FLOP` floor) and sizes escrow to **half your free balance** (`5–25 FLOP` when gas > `25x`, `1–25 FLOP` otherwise) so flat gas fees stay low relative to escrow and `2x` faucet refills compound.
-4. **Tightened 10-Gate Filter + Cryptographic `info-proof` Probe + 60m Per-Miner Cooldown:** Defaults to the calibrated `1.0–2.0 FLOP` band, requires `slots >= 5`, `in_progress <= 20`, reliability `>= 55%`, `recentPaidSettlementAt <= 30m`, cryptographic sr25519 `/session/info-proof` + `/session/offer` `200` liveness check, `LOCKED < 6.0 FLOP`, `>= 30m` cooldown after a `LOCKED` channel (`>= 3m` after `PAID`), and puts miners hitting `MinerCapacityFullyReserved` or `LOCKED` on a 60m cooldown (`state/miner-cooldown.json`). Sessions default to `--max-duration 900` and `--max-tokens 1024`.
+1. **Multi-Directory Miner Discovery (6 Directories) + Multi-Indexer Offer Join:** Aggregates and deduplicates miners across 6 public directories (`flopmesh`, `gpupark`, `tensormesh`, `outcrop`, `sslip`, `hayes`), queries `mailbox.testnet.flop.network/api/session-offers` with per-directory indexer fallback (including full-list local filter fallback), and ranks by **Tier-1 live settlement health** (`>=90%` last 50 & `0` timeouts in last 10, 8m cache), then larger model (`32b > 14b > 8b > 4b` for higher `Gn` voucher yield), then lowest queue (`in_progress`) and longer offer duration.
+2. **Multi-Turn Growing-Context Direct Session Engine (`@flop-labs/sdk` `ChannelSession`):** Opens one channel via fresh direct `/session/offer` (or `forceOpen` with `maxTurns >= turns` and `--max-duration 10800`), runs `--turns 12` growing-context 900+ word deep-dive turns (`--max-tokens 1024`) with proactive lifetime-allowance / escrow / context-size guards, waits for calibrated `Gn` allowance (+2-block margin), and retries **cooperative close ONLY** (never falling back to `force_settle` so TOPLOC lands in the same block).
+3. **PublicNode + Official RPC Failover + Live Gas Gate (`--max-fee-mult`, default `110x`) + Compute-First Escrow Sizing:** Rotates `flop-testnet-rpc.publicnode.com` and `testnet.flop.network` (HTTP + WS) with `@polkadot/api` transient `unhandledRejection` crash guards. Sizes each channel to **`max(0.50, minerFloor + 0.05)`** (`0.50–1.50 FLOP` default) because Dec 17+ vouchers follow `min(escrow, Gn * 2e-8)` and `0.50 FLOP` (`0.425` minerPaid) is the exact minimum for `+10 FLOP` faucet refills.
+4. **Tightened Gate Filter + Cryptographic `info-proof` Probe + Per-Miner Cooldown:** Requires `maxTurns >= 2`, `maxDuration >= 1200` blocks, `slots >= 5`, `in_progress <= 40` (soft-sorted by lowest queue), reliability `>= 55%`, live winrate `>= 55%`, cryptographic sr25519 `/session/info-proof` + `/session/offer` `200` liveness check, `LOCKED < 6.0 FLOP`, and escalating cooldowns on `MinerCapacityFullyReserved` / `LOCKED` (`state/miner-cooldown.json`).
 5. **Automated Escrow Reclaim (`reclaim`):** Sweeps `open`, `pendingAck`, and `settling` channels via `@flop-labs/sdk` and submits `computeChannel.timeout`, `expireForceOpen`, or `finalize` with `NOT_DUE` deadline and fee-vs-escrow guards.
-6. **Smart Direct Async Faucet Claim (`claim --smart`):** Signs `flop-faucet-agent/v1|<genesisHash>|<SS58>|<nonce>` directly via `@polkadot/keyring`, POSTs to `/v1/testnet/agent-claims` (`async: true`), polls `202` receipts via `/status`, rotates nonces on `409 nonce_reused`, handles Cloudflare 1015 / WAF blocks, detects live egress IP changes via `faucet.flop.network/cdn-cgi/trace` so direct IP swaps automatically get a fresh 3/day bucket, and persists pending nonces/receipts, `429` cooldowns (`nextEligibleAt`), and rolling 24h per-IP/proxy grants (`3/day`) in `state/claim-state.json`.
+6. **Smart Direct Async Faucet Claim (`claim --smart`):** Signs `flop-faucet-agent/v1|<genesisHash>|<SS58>|<nonce>` directly via `@polkadot/keyring`, POSTs to `/v1/testnet/agent-claims` (`async: true`), polls `202` receipts via `/status`, confirms on-chain balance delta within 60s on `finalized` receipts (auto-detecting and rotating stale already-credited receipts via persisted `completedNonces`), rotates nonces on `409 nonce_reused`, handles Cloudflare 1015 / WAF blocks, and persists state in `state/claim-state.json`.
 7. **Automatic Multi-Wallet Parallel Spend, Claim Sweep & Tiered Proxy Failover:** Auto-discovers `key.json` followed by numbered sibling keystores (`2.json`, `3.json`, ..., or explicit `FLOP_KEYSTORES` / `--keystores`). Runs up to `--parallel 3` eligible wallets concurrently on distinct miners (without starving overflow wallets when `key.json` is capped or in cooldown), sweeps all eligible wallets in one `claim` run, deduplicates per-wallet private proxies (`proxies.txt` / `proxies.json` / `FLOP_PROXIES`), balances across the lowest-grant healthy private proxies, and automatically fails over to live-verified free proxies from both **Proxifly** and **ProxyScrape v4** (`proxy-refresh`) when private IP quotas are saturated. `reclaim` always sweeps expired channels across all configured wallets, and `proxy-check` tests each wallet's exit IP and faucet reachability.
 
 ## Setup
@@ -30,9 +30,9 @@ node flop-farm.cjs spend
 node flop-farm.cjs spend --send
 
 # Optional spend flags:
-#   --escrow 5.0 --min-escrow 5.0 --max-escrow 25.0 --min-offers 2 --min-slots 5
-#   --max-in-progress 20 --max-fee-mult 110 --via offer
-#   --max-duration 900 --max-tokens 1024
+#   --escrow 0.50 --min-escrow 0.50 --max-escrow 1.50 --turns 12 --min-offers 2 --min-slots 5
+#   --max-in-progress 40 --max-fee-mult 110 --via offer --max-allowance-wait 900
+#   --max-duration 10800 --max-tokens 1024
 
 # 3. Async Faucet Claim — DRY RUN / LIVE / SMART
 node flop-farm.cjs claim --smart
@@ -56,7 +56,7 @@ node flop-farm.cjs cycle --send
 0 */6 * * * /home/ubuntu/flop-testnet-farm/cron-run.sh audit
 ```
 
-`cron-run.sh` spawns detached `flock -n` workers (`900s` timeout for `spend`/`audit`, `1500s` for `claim`) and writes daily logs to `logs/`.
+`cron-run.sh` spawns detached `flock -n` workers (`2400s` timeout for `spend`, `1500s` for `claim`, `900s` for `reclaim`/`audit`) and writes daily logs to `logs/`.
 
 ## Files
 * `flop-farm.cjs` — Main operator CLI (`audit`, `spend`, `claim`, `cycle`)
