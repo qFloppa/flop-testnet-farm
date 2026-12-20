@@ -352,6 +352,19 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tmp, filePath);
 }
 
+function isLockActive(name) {
+  const lockPath = path.join(STATE_DIR, `${name}.lock`);
+  if (!fs.existsSync(lockPath)) return false;
+  const info = readJsonSafe(lockPath, {});
+  if (!info.pid) return false;
+  try {
+    process.kill(info.pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function acquireLock(name) {
   ensureStateDir();
   const lockPath = path.join(STATE_DIR, `${name}.lock`);
@@ -3173,7 +3186,7 @@ async function cmdSpend(args) {
   const ignoreCooldown = Boolean(args['ignore-cooldown']);
   const parallelLimit = (explicitSingle || proxyScope === 'all')
     ? 1
-    : Math.max(1, Math.min(walletPaths.length, Number(args.parallel ?? 3)));
+    : Math.max(1, Math.min(walletPaths.length, Number(args.parallel ?? 6)));
 
   const release = send ? acquireLock('spend') : () => {};
 
@@ -3283,6 +3296,7 @@ async function cmdSpend(args) {
       }
 
       const claimState = readJsonSafe(CLAIM_STATE_FILE, {});
+      const claimActive = isLockActive('claim');
       const nowMs = Date.now();
       const ipGrantsPerDay = Number(sel.limits?.faucet?.perClient?.ipGrantsPerDay ?? 3);
       const refillMult = Number(sel.limits?.faucet?.agent?.refillSpendMultiplier ?? 2);
@@ -3335,10 +3349,17 @@ async function cmdSpend(args) {
           nowMs,
         });
         // Pause spend ONLY when a claim is due right now AND we have a local proxy IP to claim it.
-        // If batching in harvest phase (>=16 FLOP) or out of local proxy IPs (user will claim from another machine),
-        // keep spending to maximize daily inference volume and stack unclaimed spend!
+        // If batching in harvest phase (>=16 FLOP), out of local proxy IPs (user will claim from another machine),
+        // or a claim sweep is already running on another wallet while this wallet has >=16 FLOP and no active pending
+        // nonce/receipt, keep spending so queued high-balance wallets don't sit idle behind the serial claim queue!
         const claimableLocally = claimDecision.shouldClaimNow && !wCool && !globalCool && hasLocalProxy;
-        const awaitingClaim = claimableLocally;
+        const canSpendWhileClaimBusy = claimActive
+          && st.balanceFlop >= BOOTSTRAP_BALANCE_FLOP
+          && !wClaimSt.pendingNonce
+          && !wClaimSt.pendingReceipt
+          && (walletRemaining24h === null || walletRemaining24h >= 5);
+        const awaitingClaim = claimableLocally && !canSpendWhileClaimBusy;
+        const claimBusySpend = claimableLocally && canSpendWhileClaimBusy;
         if (claimableLocally) hasAnyClaimableLocally = true;
         if (claimDecision.shouldClaimNow && !wCool && !globalCool && !hasLocalProxy) {
           manualClaimNeeded.push({
@@ -3350,10 +3371,15 @@ async function cmdSpend(args) {
             cap24h: sel.walletCap24h,
           });
         }
-        return { cand, state: st, ...sizing, g10, balOk, awaitingClaim, claimDecision, hasLocalProxy, unclaimed, isPrimary: cand.isPrimary };
+        return { cand, state: st, ...sizing, g10, balOk, awaitingClaim, claimBusySpend, claimDecision, hasLocalProxy, unclaimed, isPrimary: cand.isPrimary };
       });
 
-      const readyToSpend = evals.filter((ev) => ev.g10 && ev.balOk && !ev.awaitingClaim);
+      const readyToSpend = evals
+        .filter((ev) => ev.g10 && ev.balOk && !ev.awaitingClaim)
+        .sort((a, b) => {
+          const rank = (ev) => (ev.cand.isFaucetCapped ? 2 : (ev.claimBusySpend ? 1 : 0));
+          return rank(a) - rank(b);
+        });
       const skippedReasons = evals
         .filter((ev) => !(ev.g10 && ev.balOk && !ev.awaitingClaim))
         .map((ev) => `${ev.cand.label}(${ev.awaitingClaim ? 'awaiting_claim' : (!ev.g10 ? 'gate10' : 'low_bal')})`);
@@ -3369,7 +3395,11 @@ async function cmdSpend(args) {
         selectedEvals = readyToSpend.slice(0, parallelLimit);
         const pickedDesc = selectedEvals.map((ev) => {
           const cap = ev.cand.onChainGrants ? `${ev.cand.onChainGrants.total24hFlop}/${sel.walletCap24h}` : 'N/A';
-          const tag = ev.isStarterSizing ? ',starter' : (ev.claimDecision?.eligible && !ev.claimDecision?.shouldClaimNow ? ',batching' : '');
+          const tag = ev.isStarterSizing
+            ? ',starter'
+            : (ev.claimBusySpend
+              ? ',claim_busy'
+              : (ev.claimDecision?.eligible && !ev.claimDecision?.shouldClaimNow ? ',batching' : ''));
           return `${fmtWallet(ev.cand.label)}(${C.green(`${ev.state.balanceFlop.toFixed(2)}F`)}->${C.cyan(`${ev.targetEscrow.toFixed(2)}F`)},24h=${cap}${tag})`;
         }).join(', ');
         const skipDesc = skippedReasons.length ? ` ${C.dim('|')} skipped: ${C.dim(skippedReasons.join(', '))}` : '';
@@ -4943,7 +4973,7 @@ ${C.bold('Commands:')}
     ${C.cyan('--sample <N>')}             Unique /16 subnets to test (default: 200)
     ${C.cyan('--target <N>')}             Target working proxies to cache (default: 20)
   ${C.bGreen('spend')} ${C.yellow('[--send]')}             10-gate discovery + sr25519 info-proof + direct /session/offer SDK session (DRY RUN without --send)
-    ${C.cyan('--parallel <N>')}           Max concurrent wallets per multi-wallet spend run (default: 3 when proxy-scope=faucet)
+    ${C.cyan('--parallel <N>')}           Max concurrent wallets per multi-wallet spend run (default: 6 when proxy-scope=faucet)
     ${C.cyan('--escrow <N>')}             Exact escrow in FLOP (default: miner floor + 0.05, min 0.50, cap 1.50)
     ${C.cyan('--min-escrow <N>')}         Min channel escrow in FLOP (default: 0.50, exact faucet 2x refill min)
     ${C.cyan('--max-escrow <N>')}         Max miner floor / escrow ceiling in FLOP (default: 1.50)
