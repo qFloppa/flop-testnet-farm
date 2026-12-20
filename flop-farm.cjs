@@ -499,7 +499,7 @@ const BASE_OPEN_FEE_FLOP = 0.0121;
 const BASE_TIMEOUT_FEE_FLOP = 0.0136;
 const EXISTENTIAL_DEPOSIT_FLOP = 0.01;
 const BOOTSTRAP_BALANCE_FLOP = 16.0;
-const HARVEST_TARGET_GROSS_FLOP = 5.0;
+const HARVEST_TARGET_GROSS_FLOP = 10.0;
 const DEFAULT_PROMPTS = [
   'Write a comprehensive 900+ word technical architecture deep-dive explaining how a write-ahead log (WAL) survives crashes between fsync and checkpoint commit. Cover log record layout, CRC verification, ARIES analysis/redo/undo phases, physiological vs logical logging, torn page handling, and step-by-step recovery invariants.',
   'Write a comprehensive 900+ word technical comparison of optimistic concurrency control (OCC), two-phase locking (2PL), and deterministic serializability for a globally distributed financial ledger spanning three regions. Include conflict rates, clock skew bounds, commit protocols, abort cascades, and tail-latency trade-offs.',
@@ -1156,22 +1156,23 @@ function evaluateClaimDecision({
   const mult = Math.max(1, Number(refillMult || 2));
   const remCap = walletRemaining24h !== null && Number.isFinite(walletRemaining24h) ? Math.max(0, walletRemaining24h) : walletCap24h;
   const estRefillFlop = Math.min(remCap, Math.max(10, Math.floor(gross * mult)));
-  const fillsDailyCap = walletRemaining24h !== null && Math.max(10, gross * mult) >= walletRemaining24h;
   const isBootstrap = balanceFlop < BOOTSTRAP_BALANCE_FLOP || !balOk;
-  const targetGross = Number(Math.max(0.5, Math.min(HARVEST_TARGET_GROSS_FLOP, remCap / mult)).toFixed(2));
-  const enoughBatched = gross >= targetGross;
-  const timeFallback = hoursSinceLast >= 6.0;
+  const targetGross = HARVEST_TARGET_GROSS_FLOP;
+  const minHarvestGrant = targetGross * mult;
+  const enoughBatched = gross >= targetGross && estRefillFlop >= minHarvestGrant;
+  const fillsDailyCap = walletRemaining24h !== null && (gross * mult) >= walletRemaining24h && estRefillFlop >= minHarvestGrant;
 
   let shouldClaimNow;
   if (forceHurry) {
     shouldClaimNow = true;
   } else if (forceBatch) {
-    shouldClaimNow = fillsDailyCap || !balOk || balanceFlop < 4.0 || enoughBatched || timeFallback;
+    shouldClaimNow = !balOk || balanceFlop < 4.0 || enoughBatched;
   } else {
-    // Two-phase default:
-    // - Bootstrap (<16 FLOP or unable to spend): claim immediately to compound balance up quickly
-    // - Harvest (>=16 FLOP): batch PAID spends up to ~17 FLOP gross (~34 FLOP/claim => 100/100 in 3 IP slots)
-    shouldClaimNow = fillsDailyCap || isBootstrap || enoughBatched || timeFallback;
+    // Compute-first balance-gated claiming:
+    // - Low balance (<16 FLOP or unable to spend): claim immediately after any qualifying PAID spend (+10 FLOP)
+    // - Healthy balance (>=16 FLOP): don't pause spend or burn IP slots on minimum +10 FLOP grants;
+    //   only claim once unclaimedGross >= 10 FLOP with enough 24h cap room for a >=20 FLOP refill (or balance drops <16 FLOP)
+    shouldClaimNow = isBootstrap || enoughBatched || fillsDailyCap;
   }
 
   return {
@@ -4387,9 +4388,9 @@ async function cmdClaim(args) {
         continue;
       }
 
-      // Two-phase smart claim trigger (evaluated before proxy rotation so harvest-batching wallets don't waste proxy slots):
-      // - Bootstrap (<16 FLOP): claim immediately after any qualifying PAID spend to compound balance fast
-      // - Harvest (>=16 FLOP): batch PAID spends up to ~17 FLOP gross (~34 FLOP/claim => 100/100 in 3 IP slots)
+      // Compute-first balance-gated smart claim trigger (evaluated before proxy rotation so healthy-balance wallets don't burn IP slots):
+      // - Low balance (<16 FLOP): claim immediately after any qualifying PAID spend (+10 FLOP)
+      // - Healthy balance (>=16 FLOP): skip until balance drops <16 FLOP or unclaimedGross >= 10 FLOP (~+20 FLOP/claim)
       const refillMult = Number(limits?.faucet?.agent?.refillSpendMultiplier ?? 2);
       const claimDecision = evaluateClaimDecision({
         balanceFlop: before.balanceFlop,
@@ -4404,7 +4405,7 @@ async function cmdClaim(args) {
         forceBatch: Boolean(args.batch),
       });
       if (smart && !st.pendingNonce && !isStarterEligible && !claimDecision.shouldClaimNow) {
-        const msg = `[SMART SKIP] (${label}) harvest batching: bal=${before.balanceFlop.toFixed(2)} FLOP (>=${BOOTSTRAP_BALANCE_FLOP}), unclaimedGross=${unclaimed.grossFlop.toFixed(2)}/${claimDecision.targetGross.toFixed(2)} FLOP (~+${claimDecision.estRefillFlop}F), wallet24h=${onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A'}, sinceLast=${hoursSinceLast.toFixed(1)}h (<6.0h).`;
+        const msg = `[SMART SKIP] (${label}) balance-gated: bal=${before.balanceFlop.toFixed(2)} FLOP (>=${BOOTSTRAP_BALANCE_FLOP}), unclaimedGross=${unclaimed.grossFlop.toFixed(2)}/${claimDecision.targetGross.toFixed(2)} FLOP (~+${claimDecision.estRefillFlop}F), wallet24h=${onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A'}.`;
         if (send && isActiveSecondary && rotation.stage === 'claim') {
           writeRotationState({ activeAddress: address, activeLabel: label, stage: 'spend' });
         }
