@@ -119,6 +119,144 @@ const FLOPSCAN_BASE = 'https://testnet.flopscan.io';
 const READER_BASE = 'https://testnet-reader.flop.network';
 const UA = 'flop-farm/1.0';
 
+// ANSI terminal styling (auto-enabled on TTY; respects NO_COLOR, FORCE_COLOR, --color, --no-color)
+let USE_COLOR = false;
+let USE_STDERR_COLOR = false;
+
+function computeColorEnabled(streamIsTty, argv = process.argv) {
+  if (argv.includes('--no-color') || (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== '')) {
+    return false;
+  }
+  if (argv.includes('--color')) return true;
+  if (process.env.FORCE_COLOR !== undefined && process.env.FORCE_COLOR !== '' && process.env.FORCE_COLOR !== '0') {
+    return true;
+  }
+  if (process.env.TERM === 'dumb') return false;
+  return Boolean(streamIsTty);
+}
+
+function initColors(argv = process.argv) {
+  USE_COLOR = computeColorEnabled(process.stdout.isTTY, argv);
+  USE_STDERR_COLOR = computeColorEnabled(process.stderr.isTTY, argv);
+}
+initColors();
+
+const ANSI = {
+  reset: '\x1b[0m',
+  bold: '\x1b[1m',
+  dim: '\x1b[2m',
+  red: '\x1b[31m',
+  green: '\x1b[32m',
+  yellow: '\x1b[33m',
+  blue: '\x1b[34m',
+  magenta: '\x1b[35m',
+  cyan: '\x1b[36m',
+  white: '\x1b[37m',
+  gray: '\x1b[90m',
+  brightRed: '\x1b[91m',
+  brightGreen: '\x1b[92m',
+  brightYellow: '\x1b[93m',
+  brightBlue: '\x1b[94m',
+  brightMagenta: '\x1b[95m',
+  brightCyan: '\x1b[96m',
+};
+
+function style(text, codes, useColor = USE_COLOR) {
+  const str = String(text);
+  if (!useColor || !codes) return str;
+  return `${codes}${str}${ANSI.reset}`;
+}
+
+const C = {
+  bold: (s) => style(s, ANSI.bold),
+  dim: (s) => style(s, ANSI.dim),
+  gray: (s) => style(s, ANSI.gray),
+  red: (s) => style(s, ANSI.red),
+  green: (s) => style(s, ANSI.green),
+  yellow: (s) => style(s, ANSI.yellow),
+  blue: (s) => style(s, ANSI.brightBlue),
+  magenta: (s) => style(s, ANSI.magenta),
+  cyan: (s) => style(s, ANSI.cyan),
+  bRed: (s) => style(s, ANSI.bold + ANSI.brightRed),
+  bGreen: (s) => style(s, ANSI.bold + ANSI.brightGreen),
+  bYellow: (s) => style(s, ANSI.bold + ANSI.brightYellow),
+  bBlue: (s) => style(s, ANSI.bold + ANSI.brightBlue),
+  bMagenta: (s) => style(s, ANSI.bold + ANSI.brightMagenta),
+  bCyan: (s) => style(s, ANSI.bold + ANSI.brightCyan),
+  bWhite: (s) => style(s, ANSI.bold + ANSI.white),
+  errRed: (s) => style(s, ANSI.bold + ANSI.brightRed, USE_STDERR_COLOR),
+  errYellow: (s) => style(s, ANSI.bold + ANSI.brightYellow, USE_STDERR_COLOR),
+  errDim: (s) => style(s, ANSI.dim, USE_STDERR_COLOR),
+};
+
+function fmtBanner(s) { return C.bCyan(s); }
+function fmtLabel(s) { return C.cyan(s); }
+function fmtWallet(s) { return C.bold(s); }
+function fmtStatus(status) {
+  const u = String(status || '').toUpperCase();
+  if (u === 'ACTIVE' || u === 'PASS' || u === 'OK' || u === 'OPEN') return C.bGreen(status);
+  if (u === 'CAPPED' || u === 'BLOCKED' || u === 'FAIL') return C.bRed(status);
+  if (u === 'STANDBY' || u === 'DEFER' || u === 'PENDING') return C.bYellow(status);
+  return C.bold(status);
+}
+function fmtBalance(flop, digits = 6) {
+  const s = `${Number(flop).toFixed(digits)} FLOP`;
+  if (flop >= 5) return C.bGreen(s);
+  if (flop >= 1) return C.bYellow(s);
+  return C.bRed(s);
+}
+function fmtFeeMult(mult, digits = null) {
+  if (mult === null || mult === undefined || !Number.isFinite(Number(mult))) return C.dim('N/A');
+  const n = Number(mult);
+  const s = `${digits === null ? n : n.toFixed(digits)}x`;
+  if (n <= 45) return C.green(s);
+  if (n <= 90) return C.yellow(s);
+  return C.bRed(s);
+}
+function fmtWinrate(pct, text = null) {
+  if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) return C.dim(text ?? 'N/A');
+  const n = Number(pct);
+  const s = text ?? `${n}%`;
+  if (n >= 70) return C.green(s);
+  if (n >= 40) return C.yellow(s);
+  return C.red(s);
+}
+function fmtIpGrants(used, cap) {
+  const s = `${used}/${cap}`;
+  if (used >= cap) return C.bRed(s);
+  if (used >= Math.max(1, cap - 1)) return C.yellow(s);
+  return C.green(s);
+}
+function fmtWallet24h(claimed, cap, rem) {
+  const s = `${claimed}/${cap}`;
+  if (rem !== null && rem !== undefined && rem < MIN_FAUCET_ROOM_FLOP) return C.bRed(s);
+  if (claimed > 0) return C.yellow(s);
+  return C.green(s);
+}
+function fmtMs(ms) {
+  const s = `${ms}ms`;
+  if (ms <= 800) return C.green(s);
+  if (ms <= 2500) return C.yellow(s);
+  return C.red(s);
+}
+function fmtHttpStatus(status) {
+  const n = Number(status);
+  const s = `HTTP ${status}`;
+  if (n >= 200 && n < 300) return C.bGreen(s);
+  if (n === 429 || n === 503) return C.bYellow(s);
+  if (n >= 400) return C.bRed(s);
+  return C.bold(s);
+}
+function fmtNoticeMsg(msg) {
+  const s = String(msg || '');
+  if (/^(GAS GATE BLOCKED|Gate 10 BLOCKED|ALL WALLETS FAUCET-CAPPED|Insufficient balance)/i.test(s)) return C.bRed(s);
+  if (/^(Global faucet cooldown|Rate-limited|Proxy\/IP cooldown|IP daily grant cap|All \d+ wallets reached)/i.test(s)) return C.bYellow(s);
+  if (/^\[SMART SKIP\]/i.test(s)) return s.replace(/^\[SMART SKIP\]/i, C.bCyan('[SMART SKIP]'));
+  if (/^No qualifying spend/i.test(s)) return C.dim(s);
+  if (/^Rotation:/i.test(s)) return s.replace(/^Rotation:/i, C.cyan('Rotation:'));
+  return s;
+}
+
 const BASE_DIR = __dirname;
 
 function loadDotEnv(envPath) {
@@ -167,10 +305,10 @@ const TESTNET_RPC_HTTP_LIST = [
 process.on('unhandledRejection', (reason) => {
   const msg = String(reason?.message || reason || '');
   if (/fetch failed|UnknownBlock|disconnected|abnormal closure|4001|4003|ECONNRESET|ETIMEDOUT|ENOTFOUND|WebSocket|subscribeRuntimeVersion|RPC/i.test(msg)) {
-    console.error(`[RPC-GUARD] Caught transient unhandled rejection (continuing): ${msg.slice(0, 180)}`);
+    console.error(`${C.errYellow('[RPC-GUARD]')} ${C.errDim(`Caught transient unhandled rejection (continuing): ${msg.slice(0, 180)}`)}`);
     return;
   }
-  console.error(`[UNHANDLED REJECTION] ${msg.slice(0, 300)}`);
+  console.error(`${C.errRed('[UNHANDLED REJECTION]')} ${msg.slice(0, 300)}`);
 });
 
 async function connectFlopApiWithFailover(sdk, expectedGenesisHash) {
@@ -183,7 +321,7 @@ async function connectFlopApiWithFailover(sdk, expectedGenesisHash) {
       return api;
     } catch (err) {
       lastErr = err;
-      console.error(`[RPC-FAILOVER] Failed to connect ${rpcUrl}: ${String(err?.message || err).slice(0, 140)}; trying next endpoint...`);
+      console.error(`${C.errYellow('[RPC-FAILOVER]')} Failed to connect ${rpcUrl}: ${String(err?.message || err).slice(0, 140)}; trying next endpoint...`);
     }
   }
   throw lastErr || new Error('All testnet RPC endpoints failed');
@@ -248,7 +386,7 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
+      if (!['color', 'no-color'].includes(key) && next !== undefined && !next.startsWith('--')) {
         args[key] = next;
         i++;
       } else {
@@ -910,9 +1048,9 @@ async function refreshFreeProxies({ sampleSize = 200, targetWorking = 20, concur
   };
   writeJsonAtomic(FREE_PROXIES_CACHE_FILE, payload);
   if (!quiet) {
-    console.log(`Free proxy refresh (proxifly=${sourceCounts.proxifly}, proxyscrape=${sourceCounts.proxyscrape}): tested ${candidates.length} unique /16 subnets -> ${payload.proxies.length} working against faucet.`);
+    console.log(`${fmtBanner('Free proxy refresh')} ${C.dim(`(proxifly=${sourceCounts.proxifly}, proxyscrape=${sourceCounts.proxyscrape})`)}: tested ${C.bold(candidates.length)} unique /16 subnets -> ${payload.proxies.length > 0 ? C.bGreen(payload.proxies.length) : C.bRed(payload.proxies.length)} working against faucet.`);
     for (const p of payload.proxies) {
-      console.log(`  OK: ${p.url.padEnd(34)} ${String(p.ms).padStart(4)}ms  ${(p.source || '?').padEnd(11)} ${p.country || '?'}`);
+      console.log(`  ${C.bGreen('OK')}: ${C.cyan(p.url.padEnd(34))} ${fmtMs(String(p.ms).padStart(4))}  ${C.dim((p.source || '?').padEnd(11))} ${C.yellow(p.country || '?')}`);
     }
   }
   return payload;
@@ -1951,20 +2089,37 @@ async function buildWalletAudit({ keystorePath, address, proxyUrl = null, direct
 }
 
 function printWalletAudit({ out, state, unclaimed, ipGrants24h, ipGrantsPerDay, walletCap24h, walletRemaining24h }, tag = '') {
-  const suffix = tag ? ` [${tag}]` : '';
-  console.log(`Wallet:    ${out.wallet.address} (${out.wallet.keystore})${suffix}`);
-  console.log(`Proxy:     ${out.proxy.display}${out.proxy.configured ? ` (scope=${out.proxy.scope})` : ''}`);
-  console.log(`Balance:   ${out.balanceFlop.toFixed(6)} FLOP (nonce=${state.nonce}, txCount=${state.txCount}) | feeMult=${out.feeMultiplier ?? 'N/A'}x`);
-  console.log(`Channels:  ${state.paid} PAID / ${state.locked} LOCKED / ${state.refunded} REFUNDED | winrate=${out.channels.winratePct ?? 'N/A'}% | locked=${out.channels.lockedEscrowFlop} FLOP | newest=${out.channels.newestChannelAgeMin ?? 'N/A'}m | newestLocked=${out.channels.newestLockedAgeMin ?? 'N/A'}m`);
-  console.log(`Unclaimed: ${unclaimed.count} PAID (${out.unclaimedSinceGrant.grossFlop} gross / ${out.unclaimedSinceGrant.minerPaidFlop} minerPaid FLOP, refillEligible=${out.unclaimedSinceGrant.eligibleForRefill}, starterEligible=${out.unclaimedSinceGrant.eligibleForStarter})`);
-  console.log(`Vouchers:  ${out.vouchers.mints} mints, ${out.vouchers.unitsFlop} units`);
-  console.log(`Gate 10:   ${out.gate10Pass ? 'PASS' : 'BLOCKED'} (locked < 6.0 FLOP, lockedCooldown >= 30m, paidCooldown >= 3m) | minerCooldowns=${out.minerCooldownCount}`);
+  const suffix = tag ? ` [${fmtStatus(tag)}]` : '';
+  const sep = C.dim('|');
+  const paidStr = state.paid > 0 ? C.green(`${state.paid} PAID`) : C.dim(`${state.paid} PAID`);
+  const lockedStr = state.locked > 0 ? C.yellow(`${state.locked} LOCKED`) : C.dim(`${state.locked} LOCKED`);
+  const refundedStr = state.refunded > 0 ? C.dim(`${state.refunded} REFUNDED`) : C.dim(`${state.refunded} REFUNDED`);
+  const lockedAmtStr = out.channels.lockedEscrowFlop >= 6
+    ? C.bRed(`${out.channels.lockedEscrowFlop} FLOP`)
+    : out.channels.lockedEscrowFlop > 0
+      ? C.yellow(`${out.channels.lockedEscrowFlop} FLOP`)
+      : C.dim(`${out.channels.lockedEscrowFlop} FLOP`);
+  const refillBadge = out.unclaimedSinceGrant.eligibleForRefill ? C.bGreen('true') : C.dim('false');
+  const starterBadge = out.unclaimedSinceGrant.eligibleForStarter ? C.bGreen('true') : C.dim('false');
+  const unclaimedCountStr = unclaimed.count > 0 ? C.bGreen(`${unclaimed.count} PAID`) : C.dim(`${unclaimed.count} PAID`);
+  const voucherUnitsStr = out.vouchers.unitsFlop > 0 ? C.bMagenta(`${out.vouchers.unitsFlop} units`) : C.dim(`${out.vouchers.unitsFlop} units`);
+  const faucetStatusStr = out.faucet.status === 'open' ? C.green(out.faucet.status) : C.bRed(out.faucet.status ?? 'N/A');
+  const signingHeldStr = out.faucet.signingHeld ? C.bRed('true') : C.green('false');
+  const proxyDisplay = out.proxy.configured ? C.blue(out.proxy.display) : C.yellow(out.proxy.display);
+
+  console.log(`${fmtLabel('Wallet:')}    ${fmtWallet(out.wallet.address)} ${C.dim(`(${out.wallet.keystore})`)}${suffix}`);
+  console.log(`${fmtLabel('Proxy:')}     ${proxyDisplay}${out.proxy.configured ? C.dim(` (scope=${out.proxy.scope})`) : ''}`);
+  console.log(`${fmtLabel('Balance:')}   ${fmtBalance(out.balanceFlop, 6)} ${C.dim(`(nonce=${state.nonce}, txCount=${state.txCount})`)} ${sep} feeMult=${fmtFeeMult(out.feeMultiplier)}`);
+  console.log(`${fmtLabel('Channels:')}  ${paidStr} / ${lockedStr} / ${refundedStr} ${sep} winrate=${fmtWinrate(out.channels.winratePct)} ${sep} locked=${lockedAmtStr} ${sep} ${C.dim(`newest=${out.channels.newestChannelAgeMin ?? 'N/A'}m | newestLocked=${out.channels.newestLockedAgeMin ?? 'N/A'}m`)}`);
+  console.log(`${fmtLabel('Unclaimed:')} ${unclaimedCountStr} (${C.bold(out.unclaimedSinceGrant.grossFlop)} gross / ${C.bold(out.unclaimedSinceGrant.minerPaidFlop)} minerPaid FLOP, refillEligible=${refillBadge}, starterEligible=${starterBadge})`);
+  console.log(`${fmtLabel('Vouchers:')}  ${C.magenta(`${out.vouchers.mints} mints`)}, ${voucherUnitsStr}`);
+  console.log(`${fmtLabel('Gate 10:')}   ${out.gate10Pass ? fmtStatus('PASS') : fmtStatus('BLOCKED')} ${C.dim('(locked < 6.0 FLOP, lockedCooldown >= 30m, paidCooldown >= 3m)')} ${sep} minerCooldowns=${out.minerCooldownCount > 0 ? C.yellow(out.minerCooldownCount) : C.green(out.minerCooldownCount)}`);
   const chain24hStr = out.onChainFaucet24h
-    ? `wallet24h=${out.onChainFaucet24h.claimedFlop}/${walletCap24h} FLOP (rem=${walletRemaining24h}${out.onChainFaucet24h.nextRoomAt ? `, +${out.onChainFaucet24h.nextRoomFlop} @ ${out.onChainFaucet24h.nextRoomAt}` : ''})`
-    : 'wallet24h=N/A';
-  console.log(`Faucet:    status=${out.faucet.status} signingHeld=${out.faucet.signingHeld} queue=${out.faucet.queueWaiting}/${out.faucet.queueCapacity} ipGrants24h=${ipGrants24h}/${ipGrantsPerDay} | ${chain24hStr}`);
+    ? `wallet24h=${fmtWallet24h(out.onChainFaucet24h.claimedFlop, walletCap24h, walletRemaining24h)} FLOP (rem=${walletRemaining24h < MIN_FAUCET_ROOM_FLOP ? C.bRed(walletRemaining24h) : C.green(walletRemaining24h)}${out.onChainFaucet24h.nextRoomAt ? C.dim(`, +${out.onChainFaucet24h.nextRoomFlop} @ ${out.onChainFaucet24h.nextRoomAt}`) : ''})`
+    : `wallet24h=${C.dim('N/A')}`;
+  console.log(`${fmtLabel('Faucet:')}    status=${faucetStatusStr} signingHeld=${signingHeldStr} queue=${C.bold(`${out.faucet.queueWaiting}/${out.faucet.queueCapacity}`)} ipGrants24h=${fmtIpGrants(ipGrants24h, ipGrantsPerDay)} ${sep} ${chain24hStr}`);
   if (out.savedClaimState) {
-    console.log(`ClaimSt:   ${JSON.stringify(out.savedClaimState)}`);
+    console.log(`${fmtLabel('ClaimSt:')}   ${C.dim(JSON.stringify(out.savedClaimState))}`);
   }
 }
 
@@ -1992,7 +2147,7 @@ async function cmdAudit(args) {
     if (args.json) {
       console.log(JSON.stringify(res.out, null, 2));
     } else {
-      console.log(`=== FLOP TESTNET AUDIT (${timestamp}) ===`);
+      console.log(fmtBanner(`=== FLOP TESTNET AUDIT (${timestamp}) ===`));
       printWalletAudit(res);
     }
     return res.out;
@@ -2054,21 +2209,21 @@ async function cmdAudit(args) {
   if (args.json) {
     console.log(JSON.stringify(multiOut, null, 2));
   } else {
-    console.log(`=== FLOP TESTNET AUDIT (${timestamp}) ===`);
+    console.log(fmtBanner(`=== FLOP TESTNET AUDIT (${timestamp}) ===`));
     const summaryParts = results.map((r, idx) => {
       const capStr = r.out.onChainFaucet24h
-        ? `${r.out.onChainFaucet24h.claimedFlop}/${r.out.onChainFaucet24h.capFlop}`
-        : 'N/A';
-      return `${idx + 1}:${r.out.wallet.label}(${capStr},${r.out.rotationStatus})`;
+        ? fmtWallet24h(r.out.onChainFaucet24h.claimedFlop, r.out.onChainFaucet24h.capFlop, r.out.onChainFaucet24h.remainingFlop)
+        : C.dim('N/A');
+      return `${C.dim(`${idx + 1}:`)}${fmtWallet(r.out.wallet.label)}(${capStr},${fmtStatus(r.out.rotationStatus)})`;
     });
     const activeDesc = activeIdx >= 0
-      ? `${results[activeIdx].out.wallet.label} (${results[activeIdx].out.wallet.address}${activeIdx > 0 ? `, stage=${activeStage}` : ', primary'})`
-      : 'NONE (all wallets 24h capped)';
-    console.log(`Rotation:  Active=${activeDesc} | Order: ${summaryParts.join(' -> ')}`);
+      ? `${C.bGreen(results[activeIdx].out.wallet.label)} ${C.dim(`(${results[activeIdx].out.wallet.address}${activeIdx > 0 ? `, stage=${activeStage}` : ', primary'})`)}`
+      : C.bRed('NONE (all wallets 24h capped)');
+    console.log(`${fmtLabel('Rotation:')}  Active=${activeDesc} ${C.dim('|')} Order: ${summaryParts.join(C.dim(' -> '))}`);
     const auditNowMs = Date.now();
     const manualQueue = [];
     results.forEach((r, idx) => {
-      console.log(`--- Wallet ${idx + 1}/${results.length}: ${r.out.wallet.label} [${r.out.rotationStatus}] ---`);
+      console.log(`${C.cyan(`--- Wallet ${idx + 1}/${results.length}:`)} ${fmtWallet(r.out.wallet.label)} [${fmtStatus(r.out.rotationStatus)}] ${C.cyan('---')}`);
       printWalletAudit(r, r.out.rotationStatus);
       if (!r.out.faucetCapped && r.out.unclaimedSinceGrant.eligibleForRefill) {
         const localOk = hasAvailableClaimProxy({
@@ -2081,12 +2236,12 @@ async function cmdAudit(args) {
         });
         if (!localOk) {
           const est = Math.min(r.walletRemaining24h ?? r.walletCap24h, Math.floor(r.unclaimed.grossFlop * Number(r.out.faucet.refillSpendMultiplier || 2)));
-          manualQueue.push(`${r.out.wallet.label}(${r.out.wallet.address}, unclaimed=${r.unclaimed.grossFlop.toFixed(2)}F, ~+${est}F)`);
+          manualQueue.push(`${fmtWallet(r.out.wallet.label)}(${C.dim(r.out.wallet.address)}, unclaimed=${C.yellow(`${r.unclaimed.grossFlop.toFixed(2)}F`)}, ${C.bGreen(`~+${est}F`)})`);
         }
       }
     });
     if (manualQueue.length > 0) {
-      console.log(`[MANUAL CLAIM NEEDED] No local proxy IP for: ${manualQueue.join(' | ')}`);
+      console.log(`${C.bYellow('[MANUAL CLAIM NEEDED]')} No local proxy IP for: ${manualQueue.join(C.dim(' | '))}`);
     }
   }
   return multiOut;
@@ -2721,7 +2876,7 @@ async function runMultiTurnDirectSession({
   const maxLifetimeGn = effectiveCap > 0n ? (effectiveCap * opened.maxDuration * 70n) / 100n : 0n;
   const maxEscrowGn = opened.pricePerGn > 0n ? ((maxFlop * 94n) / 100n) / opened.pricePerGn : 0n;
 
-  console.log(`[${label}] Opened ${channelIdHex.slice(0, 14)}... via=${signed ? 'offer' : 'force'} model=${model} cap=${effectiveCap} maxDur=${opened.maxDuration}blk maxTurns=${targetTurns} pricePerGn=${opened.pricePerGn}`);
+  console.log(`[${fmtWallet(label)}] ${C.bGreen('Opened')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} via=${C.bold(signed ? 'offer' : 'force')} model=${C.magenta(model)} cap=${effectiveCap} maxDur=${opened.maxDuration}blk maxTurns=${targetTurns} pricePerGn=${opened.pricePerGn}`);
 
   const receipts = [];
   let stopReason = 'completed_target_turns';
@@ -2752,7 +2907,7 @@ async function runMultiTurnDirectSession({
       const aggGn = session.aggregateGn();
       const estVoucher = Number(aggGn) * (Number(opened.pricePerGn) / 1e18);
       const neededBlocks = effectiveCap > 0n ? Number((aggGn + effectiveCap - 1n) / effectiveCap) : 0;
-      console.log(`[${label}] Turn ${t}/${targetTurns}: +${receipt.gN} Gn | total=${aggGn} Gn (~${estVoucher.toFixed(5)} voucher) | chars=${messages.reduce((a, m) => a + String(m.content || '').length, 0)} | allow~${neededBlocks}blk`);
+      console.log(`[${fmtWallet(label)}] ${C.cyan(`Turn ${t}/${targetTurns}`)}: ${C.green(`+${receipt.gN} Gn`)} ${C.dim('|')} total=${C.bold(`${aggGn} Gn`)} (${C.magenta(`~${estVoucher.toFixed(5)} voucher`)}) ${C.dim('|')} chars=${messages.reduce((a, m) => a + String(m.content || '').length, 0)} ${C.dim('|')} allow~${neededBlocks}blk`);
 
       if (t >= targetTurns) break;
 
@@ -2761,30 +2916,30 @@ async function runMultiTurnDirectSession({
       const projectedGn = aggGn + estNextGn;
       if (maxEscrowGn > 0n && projectedGn > maxEscrowGn) {
         stopReason = 'escrow_cap_guard';
-        console.log(`[${label}] Stopping turns after ${t}: projected Gn ${projectedGn} near escrow cap ${maxEscrowGn}`);
+        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} near escrow cap ${maxEscrowGn}`);
         break;
       }
       if (maxLifetimeGn > 0n && projectedGn > maxLifetimeGn) {
         stopReason = 'lifetime_allowance_guard';
-        console.log(`[${label}] Stopping turns after ${t}: projected Gn ${projectedGn} near 70% channel lifetime cap ${maxLifetimeGn}`);
+        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} near 70% channel lifetime cap ${maxLifetimeGn}`);
         break;
       }
       const elapsedSec = Math.floor((Date.now() - sessionStartMs) / 1000);
       const maxAllowanceBlocks = BigInt(Math.max(10, Math.floor((elapsedSec + maxAllowanceWaitSec) / 2)));
       if (effectiveCap > 0n && projectedGn > effectiveCap * maxAllowanceBlocks) {
         stopReason = 'allowance_wait_budget';
-        console.log(`[${label}] Stopping turns after ${t}: projected Gn ${projectedGn} would exceed ${maxAllowanceWaitSec}s allowance wait budget (cap=${effectiveCap})`);
+        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} would exceed ${maxAllowanceWaitSec}s allowance wait budget (cap=${effectiveCap})`);
         break;
       }
       if ((Date.now() - sessionStartMs) > turnBudgetMs) {
         stopReason = 'turn_time_budget';
-        console.log(`[${label}] Stopping turns after ${t}: reached turn phase time budget (${Math.round(turnBudgetMs / 1000)}s)`);
+        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} reached turn phase time budget (${Math.round(turnBudgetMs / 1000)}s)`);
         break;
       }
       const totalChars = messages.reduce((acc, m) => acc + String(m.content || '').length, 0);
       if (totalChars > maxCharsContext) {
         stopReason = 'context_size_guard';
-        console.log(`[${label}] Stopping turns after ${t}: context reached ${totalChars} chars`);
+        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} context reached ${totalChars} chars`);
         break;
       }
 
@@ -2793,7 +2948,7 @@ async function runMultiTurnDirectSession({
     } catch (turnErr) {
       if (session.turnsVerified() > 0) {
         stopReason = `turn_${t}_error_saved_${session.turnsVerified()}`;
-        console.log(`[${label}] Turn ${t} failed after ${session.turnsVerified()} verified turn(s) (${session.aggregateGn()} Gn): ${String(turnErr?.message || turnErr).slice(0, 160)} — settling verified work cooperatively!`);
+        console.log(`[${fmtWallet(label)}] ${C.bYellow(`Turn ${t} failed`)} after ${C.green(`${session.turnsVerified()} verified turn(s)`)} (${session.aggregateGn()} Gn): ${String(turnErr?.message || turnErr).slice(0, 160)} — settling verified work cooperatively!`);
         break;
       }
       throw turnErr;
@@ -2826,7 +2981,7 @@ async function runMultiTurnDirectSession({
       if (Date.now() - lastLogMs >= 30000) {
         const neededBlocks = cap > 0n ? (gn + cap - 1n) / cap + 2n : 0n;
         const leftBlocks = neededBlocks > elapsed ? neededBlocks - elapsed : 1n;
-        console.log(`[${label}] Waiting for allowance on ${channelIdHex.slice(0, 14)}...: Gn=${gn} / allowed=${cap * duration} (~${leftBlocks}blk / ~${Number(leftBlocks) * 2}s left)`);
+        console.log(`[${fmtWallet(label)}] ${C.dim('Waiting for allowance on')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)}: Gn=${C.bold(gn)} / allowed=${cap * duration} ${C.yellow(`(~${leftBlocks}blk / ~${Number(leftBlocks) * 2}s left)`)}`);
         lastLogMs = Date.now();
       }
       await sleep(3000);
@@ -2859,12 +3014,12 @@ async function runMultiTurnDirectSession({
         }
         const snap = await rt.snapshot(channelId).catch(() => null);
         if (snap?.channel?.state === 'Closed') {
-          console.log(`[${label}] Channel ${channelIdHex.slice(0, 14)}... is now Closed on-chain after cooperative close attempt ${attempt}.`);
+          console.log(`[${fmtWallet(label)}] Channel ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} is now ${C.bGreen('Closed')} on-chain after cooperative close attempt ${attempt}.`);
           break;
         }
         const blocksLeft = snap?.channel ? (snap.channel.openedAt + snap.channel.maxDuration - snap.block) : 0n;
         if (attempt < maxCloseAttempts && blocksLeft > 20n) {
-          console.log(`[${label}] Cooperative close attempt ${attempt}/${maxCloseAttempts} failed (${String(closeErr?.message || closeErr).slice(0, 140)}); retrying in 15s (NEVER force closing)...`);
+          console.log(`[${fmtWallet(label)}] ${C.yellow(`Cooperative close attempt ${attempt}/${maxCloseAttempts} failed`)} (${String(closeErr?.message || closeErr).slice(0, 140)}); retrying in 15s (NEVER force closing)...`);
           await sleep(15000);
           continue;
         }
@@ -3027,7 +3182,7 @@ async function cmdSpend(args) {
     const feeMult = await fetchNextFeeMultiplier().catch(() => null);
     if (feeMult !== null && feeMult > maxFeeMult) {
       const msg = `GAS GATE BLOCKED: nextFeeMultiplier=${feeMult.toFixed(2)}x > max=${maxFeeMult}x. Skipping extreme-gas period.`;
-      if (!quiet) console.log(msg);
+      if (!quiet) console.log(fmtNoticeMsg(msg));
       return { ok: false, blocked: 'high_gas', feeMult, msg };
     }
 
@@ -3123,7 +3278,7 @@ async function cmdSpend(args) {
           ? ` Earliest slot: ${earliest.label} (+${earliest.onChainGrants.nextRoomFlop} FLOP @ ${earliest.onChainGrants.nextRoomAt}).`
           : '';
         const msg = `ALL WALLETS FAUCET-CAPPED (${sel.checked.length}/${sel.checked.length} at ${sel.walletCap24h}/${sel.walletCap24h} FLOP). Pausing spend until a wallet becomes available.${nextDesc}`;
-        if (!quiet || !send) console.log(msg);
+        if (!quiet || !send) console.log(fmtNoticeMsg(msg));
         return { ok: false, blocked: 'all_wallets_24h_cap', nextRoomAt: earliest?.onChainGrants?.nextRoomAt || null, msg };
       }
 
@@ -3206,7 +3361,7 @@ async function cmdSpend(args) {
       if (manualClaimNeeded.length > 0) {
         for (const m of manualClaimNeeded) {
           const capStr = m.used24h !== null ? `${m.used24h}/${m.cap24h}` : 'N/A';
-          console.log(`[MANUAL CLAIM NEEDED] ${m.label} (${m.address}): unclaimed=${m.grossFlop.toFixed(2)} FLOP (~+${m.estRefillFlop} FLOP, 24h=${capStr}) — no local proxy IP available; claim from another machine.`);
+          console.log(`${C.bYellow('[MANUAL CLAIM NEEDED]')} ${fmtWallet(m.label)} ${C.dim(`(${m.address})`)}: unclaimed=${C.yellow(`${m.grossFlop.toFixed(2)} FLOP`)} (${C.bGreen(`~+${m.estRefillFlop} FLOP`)}, 24h=${capStr}) — no local proxy IP available; claim from another machine.`);
         }
       }
 
@@ -3215,23 +3370,23 @@ async function cmdSpend(args) {
         const pickedDesc = selectedEvals.map((ev) => {
           const cap = ev.cand.onChainGrants ? `${ev.cand.onChainGrants.total24hFlop}/${sel.walletCap24h}` : 'N/A';
           const tag = ev.isStarterSizing ? ',starter' : (ev.claimDecision?.eligible && !ev.claimDecision?.shouldClaimNow ? ',batching' : '');
-          return `${ev.cand.label}(${ev.state.balanceFlop.toFixed(2)}F->${ev.targetEscrow.toFixed(2)}F,24h=${cap}${tag})`;
+          return `${fmtWallet(ev.cand.label)}(${C.green(`${ev.state.balanceFlop.toFixed(2)}F`)}->${C.cyan(`${ev.targetEscrow.toFixed(2)}F`)},24h=${cap}${tag})`;
         }).join(', ');
-        const skipDesc = skippedReasons.length ? ` | skipped: ${skippedReasons.join(', ')}` : '';
+        const skipDesc = skippedReasons.length ? ` ${C.dim('|')} skipped: ${C.dim(skippedReasons.join(', '))}` : '';
         const primaryDesc = sel.primary.capped
-          ? ` | primary ${sel.primary.label} capped (${sel.primary.onChainGrants?.total24hFlop}/${sel.walletCap24h})`
+          ? ` ${C.dim('|')} primary ${fmtWallet(sel.primary.label)} ${C.bRed('capped')} (${sel.primary.onChainGrants?.total24hFlop}/${sel.walletCap24h})`
           : '';
-        rotationNote = `Rotation [parallel=${selectedEvals.length}/${parallelLimit}]: selected ${pickedDesc}${skipDesc}${primaryDesc}`;
+        rotationNote = `${fmtLabel('Rotation')} ${C.dim(`[parallel=${selectedEvals.length}/${parallelLimit}]`)}: selected ${pickedDesc}${skipDesc}${primaryDesc}`;
         if (!quiet || !send) console.log(rotationNote);
       } else {
         // Trigger claim if any wallet is waiting on a local refill, and report why nothing could spend
         if (hasAnyClaimableLocally && send && !args['no-auto-claim']) {
           if (process.env.FOREGROUND === '1') {
-            console.log('[HURRY] Running inline smart faucet claim for wallets awaiting local refill...');
+            console.log(`${C.bCyan('[HURRY]')} Running inline smart faucet claim for wallets awaiting local refill...`);
             try {
               await cmdClaim({ send: true, smart: true, quiet: false, 'max-attempts': 6 });
             } catch (e) {
-              console.log(`[HURRY] Inline claim skipped: ${String(e?.message || e).slice(0, 140)}`);
+              console.log(`${C.bYellow('[HURRY]')} Inline claim skipped: ${String(e?.message || e).slice(0, 140)}`);
             }
           } else {
             const cronScript = path.join(BASE_DIR, 'cron-run.sh');
@@ -3243,7 +3398,7 @@ async function cmdSpend(args) {
                   env: { ...process.env, FOREGROUND: '0' },
                 });
                 trigger.unref();
-                console.log('[HURRY] Triggered faucet claim for wallets awaiting refill.');
+                console.log(`${C.bCyan('[HURRY]')} Triggered faucet claim for wallets awaiting refill.`);
               } catch {}
             }
           }
@@ -3251,7 +3406,7 @@ async function cmdSpend(args) {
         const awaiting = evals.find((ev) => ev.awaitingClaim);
         if (awaiting) {
           const msg = `Rotation: all eligible wallets are awaiting faucet claim or blocked (${skippedReasons.join(', ')}).`;
-          if (!quiet || !send) console.log(msg);
+          if (!quiet || !send) console.log(fmtNoticeMsg(msg));
           return { ok: false, blocked: 'awaiting_claim', wallet: awaiting.cand.label, address: awaiting.cand.address, msg };
         }
         selectedEvals = [evals[0]];
@@ -3262,12 +3417,12 @@ async function cmdSpend(args) {
     const firstEv = selectedEvals[0];
     if (!firstEv.g10) {
       const msg = `Gate 10 BLOCKED (${firstEv.cand.label}): locked=${firstEv.state.lockedEscrowFlop.toFixed(2)} FLOP (<6.0), newestLocked=${firstEv.state.newestLockedAgeMin?.toFixed(1) ?? 'N/A'}m (>=30m), newest=${firstEv.state.newestChannelAgeMin?.toFixed(1) ?? 'N/A'}m (>=3m). Doing nothing.`;
-      if (!quiet) console.log(msg);
+      if (!quiet) console.log(fmtNoticeMsg(msg));
       return { ok: false, blocked: 'gate10', wallet: firstEv.cand.label, address: firstEv.cand.address, msg };
     }
     if (!firstEv.balOk) {
       const msg = `Insufficient balance on ${firstEv.cand.label} (${firstEv.state.balanceFlop.toFixed(4)} FLOP) for target escrow >= ${firstEv.usedMinEscrow} FLOP + ${firstEv.usedGasBuffer} FLOP gas buffer (feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x).`;
-      if (!quiet) console.log(msg);
+      if (!quiet) console.log(fmtNoticeMsg(msg));
       return { ok: false, blocked: 'balance', wallet: firstEv.cand.label, address: firstEv.cand.address, msg };
     }
 
@@ -3287,26 +3442,30 @@ async function cmdSpend(args) {
     });
 
     if (!quiet || !send) {
-      const dirSummary = Object.entries(disc.dirCounts).map(([k, v]) => `${k}=${v}`).join(' ');
+      const sep = C.dim('|');
+      const dirSummary = Object.entries(disc.dirCounts)
+        .map(([k, v]) => `${k}=${v === 'err' ? C.red(v) : C.green(v)}`)
+        .join(' ');
       if (selectedEvals.length === 1) {
         const ev = selectedEvals[0];
         const wp = proxyMap.get(ev.cand.address) || null;
-        console.log(`Wallet: ${ev.cand.address} (${ev.cand.label}, proxy=${redactProxyUrl(wp)}${wp ? `/${proxyScope}` : ''}) | Balance: ${ev.state.balanceFlop.toFixed(6)} FLOP | Locked: ${ev.state.lockedEscrowFlop.toFixed(2)} FLOP | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x)`);
-        console.log(`Sizing: escrowCap=${ev.targetEscrow.toFixed(2)} FLOP (min=${ev.usedMinEscrow.toFixed(2)}) | gasBuffer=${ev.usedGasBuffer.toFixed(2)} FLOP${ev.isStarterSizing ? ' (starter-safe)' : ''}${ev.isFragile ? ' [strict-miner-gate]' : ''} | via=${via} | turns=${turns} | duration=${maxDuration}s | tokens=${maxTokens} | minRel=${minReliability}% | minLive=${minLiveWinrate}%`);
+        console.log(`${fmtLabel('Wallet:')} ${fmtWallet(ev.cand.address)} ${C.dim(`(${ev.cand.label}, proxy=${redactProxyUrl(wp)}${wp ? `/${proxyScope}` : ''})`)} ${sep} ${fmtLabel('Balance:')} ${fmtBalance(ev.state.balanceFlop, 6)} ${sep} ${fmtLabel('Locked:')} ${ev.state.lockedEscrowFlop > 0 ? C.yellow(`${ev.state.lockedEscrowFlop.toFixed(2)} FLOP`) : C.dim(`${ev.state.lockedEscrowFlop.toFixed(2)} FLOP`)} ${sep} feeMult=${fmtFeeMult(feeMult, 1)} ${C.dim(`(cap ${maxFeeMult}x)`)}`);
+        console.log(`${fmtLabel('Sizing:')} escrowCap=${C.bCyan(`${ev.targetEscrow.toFixed(2)} FLOP`)} ${C.dim(`(min=${ev.usedMinEscrow.toFixed(2)})`)} ${sep} gasBuffer=${C.yellow(`${ev.usedGasBuffer.toFixed(2)} FLOP`)}${ev.isStarterSizing ? C.cyan(' (starter-safe)') : ''}${ev.isFragile ? C.yellow(' [strict-miner-gate]') : ''} ${sep} via=${C.bold(via)} ${sep} turns=${C.bold(turns)} ${sep} duration=${maxDuration}s ${sep} tokens=${maxTokens} ${sep} minRel=${minReliability}% ${sep} minLive=${minLiveWinrate}%`);
       } else {
-        console.log(`Batch: ${selectedEvals.length} wallets | feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x (cap ${maxFeeMult}x) | escrow=${minEscrow.toFixed(2)}..${maxEscrow.toFixed(2)} FLOP | gasBuffer=${gasBuffer.toFixed(2)} FLOP | via=${via} | turns=${turns} | duration=${maxDuration}s | tokens=${maxTokens} | minLive=${minLiveWinrate}%`);
+        console.log(`${fmtLabel('Batch:')} ${C.bCyan(`${selectedEvals.length} wallets`)} ${sep} feeMult=${fmtFeeMult(feeMult, 1)} ${C.dim(`(cap ${maxFeeMult}x)`)} ${sep} escrow=${C.bCyan(`${minEscrow.toFixed(2)}..${maxEscrow.toFixed(2)} FLOP`)} ${sep} gasBuffer=${C.yellow(`${gasBuffer.toFixed(2)} FLOP`)} ${sep} via=${C.bold(via)} ${sep} turns=${C.bold(turns)} ${sep} duration=${maxDuration}s ${sep} tokens=${maxTokens} ${sep} minLive=${minLiveWinrate}%`);
       }
-      console.log(`Discovery: ${disc.totalDiscovered} unique (${dirSummary}) -> ${disc.passedPre} passed G1-5 -> ${disc.candidates.length} passed ALL GATES (offer floor <= ${maxBatchEscrow.toFixed(2)} FLOP)`);
+      const candCountStr = disc.candidates.length > 0 ? C.bGreen(disc.candidates.length) : C.bRed(disc.candidates.length);
+      console.log(`${fmtLabel('Discovery:')} ${C.bold(disc.totalDiscovered)} unique (${dirSummary}) -> ${C.bold(disc.passedPre)} passed G1-5 -> ${candCountStr} passed ALL GATES ${C.dim(`(offer floor <= ${maxBatchEscrow.toFixed(2)} FLOP)`)}`);
       for (const c of disc.candidates.slice(0, 10)) {
         const liveStr = c.liveWinPct !== null ? `${c.liveWinPct.toFixed(0)}%(${c.livePaid}/${c.liveResolved})` : 'N/A';
-        const tierTag = c.tier1 ? ' [T1]' : '';
-        const strictTag = isStrictStarterCandidate(c) ? ' [STARTER-OK]' : '';
-        console.log(`  ${c.name.padEnd(20)} | ${c.miner} | ${c.slug.padEnd(20)} | floor=${c.escrow.toFixed(2)} (x${c.offerCount}) | dur=${c.maxDurationBlocks}b | rel=${c.ratio.toFixed(1)}% | live=${liveStr.padEnd(12)} | slots=${c.slots ?? '?'} | in_prog=${c.inProgress ?? '?'} | age=${c.ageMin.toFixed(1)}m | ${c.probe}${tierTag}${strictTag}`);
+        const tierTag = c.tier1 ? ` ${C.bGreen('[T1]')}` : '';
+        const strictTag = isStrictStarterCandidate(c) ? ` ${C.bCyan('[STARTER-OK]')}` : '';
+        console.log(`  ${fmtWallet(c.name.padEnd(20))} ${sep} ${C.dim(c.miner)} ${sep} ${C.magenta(c.slug.padEnd(20))} ${sep} floor=${C.bCyan(c.escrow.toFixed(2))} ${C.dim(`(x${c.offerCount})`)} ${sep} dur=${c.maxDurationBlocks}b ${sep} rel=${fmtWinrate(c.ratio, `${c.ratio.toFixed(1)}%`)} ${sep} live=${fmtWinrate(c.liveWinPct, liveStr.padEnd(12))} ${sep} slots=${c.slots ?? '?'} ${sep} in_prog=${c.inProgress ?? '?'} ${sep} age=${c.ageMin.toFixed(1)}m ${sep} ${C.dim(c.probe)}${tierTag}${strictTag}`);
       }
     }
 
     if (!disc.candidates.length) {
-      if (!quiet) console.log('No candidates passed all 10 gates. Silence is correct.');
+      if (!quiet) console.log(C.yellow('No candidates passed all 10 gates. Silence is correct.'));
       return { ok: false, blocked: 'no_candidates', wallet: firstEv.cand.label, address: firstEv.cand.address };
     }
 
@@ -3338,7 +3497,7 @@ async function cmdSpend(args) {
       const distinctFirst = pool.filter((c) => !claimedPrimaryMiners.has(c.miner));
       if (!distinctFirst.length) {
         if (ev.isFragile && (!quiet || !send)) {
-          console.log(`[STARTER GATE] Skipping ${ev.cand.label} (${ev.state.balanceFlop.toFixed(2)} FLOP): no eligible miner available right now.`);
+          console.log(`${C.bYellow('[STARTER GATE]')} Skipping ${fmtWallet(ev.cand.label)} (${ev.state.balanceFlop.toFixed(2)} FLOP): no eligible miner available right now.`);
         }
         continue;
       }
@@ -3349,7 +3508,7 @@ async function cmdSpend(args) {
     }
 
     if (!walletPlans.length) {
-      if (!quiet) console.log('No candidates matched wallet escrow floors / starter safety gate. Silence is correct.');
+      if (!quiet) console.log(C.yellow('No candidates matched wallet escrow floors / starter safety gate. Silence is correct.'));
       return { ok: false, blocked: 'no_candidates', wallet: firstEv.cand.label, address: firstEv.cand.address };
     }
 
@@ -3358,7 +3517,7 @@ async function cmdSpend(args) {
         const chosen = shortlist[0];
         const wp = proxyMap.get(ev.cand.address) || null;
         const maxFlop = chooseChannelEscrow(ev, chosen);
-        console.log(`\n[DRY RUN] Wallet ${ev.cand.label} (${ev.cand.address}, proxy=${redactProxyUrl(wp)}): would run ${turns}-turn SDK direct session on up to ${shortlist.length} candidate(s) starting with ${chosen.name} (${chosen.miner}, ${chosen.slug}) escrow=${maxFlop} FLOP (floor=${chosen.escrow.toFixed(2)}) --via ${via} --max-duration ${maxDuration} --max-fee-mult ${maxFeeMult}. Pass --send to execute.`);
+        console.log(`\n${C.bCyan('[DRY RUN]')} Wallet ${fmtWallet(ev.cand.label)} ${C.dim(`(${ev.cand.address}, proxy=${redactProxyUrl(wp)})`)}: would run ${C.bold(`${turns}-turn`)} SDK direct session on up to ${shortlist.length} candidate(s) starting with ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}) escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)} --via ${via} --max-duration ${maxDuration} --max-fee-mult ${maxFeeMult}. Pass ${C.bYellow('--send')} to execute.`);
       }
       const p0 = walletPlans[0];
       return {
@@ -3411,7 +3570,7 @@ async function cmdSpend(args) {
           const prompt = args.prompt || DEFAULT_PROMPTS[Math.floor(Math.random() * DEFAULT_PROMPTS.length)];
 
           if (rotationNote && batchIdx === 0 && idx === 0) console.log(rotationNote);
-          console.log(`[SEND ${idx + 1}/${shortlist.length}] [${label}] Multi-turn (${turns}t) SDK session on ${chosen.name} (${chosen.miner}, ${chosen.slug}), escrow=${maxFlop} FLOP (floor=${chosen.escrow.toFixed(2)}), duration=${maxDuration}s, tokens=${maxTokens}, feeCap=${maxFeeMult}x, via=${via}, offers=${chosen.offerCount}, rel=${chosen.ratio.toFixed(1)}%, proxy=${redactProxyUrl(walletProxyUrl)}...`);
+          console.log(`${C.bMagenta(`[SEND ${idx + 1}/${shortlist.length}]`)} [${fmtWallet(label)}] Multi-turn (${C.bold(`${turns}t`)}) SDK session on ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}), escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)}, duration=${maxDuration}s, tokens=${maxTokens}, feeCap=${maxFeeMult}x, via=${via}, offers=${chosen.offerCount}, rel=${fmtWinrate(chosen.ratio, `${chosen.ratio.toFixed(1)}%`)}, proxy=${redactProxyUrl(walletProxyUrl)}...`);
           // Bound JS session timeout inside cron-run.sh's 2400s ceiling so settlement & history logging always finish cleanly
           const runTimeoutMs = Math.min(2100000, Math.max(480000, (maxAllowanceWaitSec + 900) * 1000));
           const res = await withWalletProxyFetch(walletProxyUrl, proxyScope, () => runSdkSession({
@@ -3441,7 +3600,7 @@ async function cmdSpend(args) {
 
           const newChannelOpened = after.channelsTotal > beforeChannels;
           if (newChannelOpened && after.locked > state.locked) {
-            console.log(`[${label}] Channel opened and currently LOCKED. Waiting 180s for late settlement (BUG 2)...`);
+            console.log(`[${fmtWallet(label)}] Channel opened and currently ${C.bYellow('LOCKED')}. Waiting 180s for late settlement (BUG 2)...`);
             await sleep(180000);
             after = await fetchAccountState(address);
           }
@@ -3476,7 +3635,12 @@ async function cmdSpend(args) {
           };
           appendHistory(result);
           lastResult = result;
-          console.log(`SPEND RESULT: ${JSON.stringify(result)}`);
+          const spendPrefix = after.paid > state.paid
+            ? C.bGreen('SPEND RESULT:')
+            : (newChannelOpened && after.locked > state.locked)
+              ? C.bYellow('SPEND RESULT:')
+              : C.bCyan('SPEND RESULT:');
+          console.log(`${spendPrefix} ${JSON.stringify(result)}`);
 
           // Apply escalating per-miner cooldowns (repeat timeouts get 2h -> 6h -> 24h bans)
           if (rawOut.includes('MinerCapacityFullyReserved')) {
@@ -3487,12 +3651,12 @@ async function cmdSpend(args) {
             setMinerCooldown(chosen.miner, 'OfferExpired', 30);
           } else if (newChannelOpened && after.locked > state.locked) {
             const cInfo = setMinerCooldown(chosen.miner, 'stayed_LOCKED', 120, { escalate: true });
-            console.log(`[${label}] Cooled down ${chosen.name} for ${cInfo.minutes}m (strike #${cInfo.strikes} in 24h, stayed_LOCKED).`);
+            console.log(`[${fmtWallet(label)}] ${C.yellow(`Cooled down ${chosen.name}`)} for ${C.bold(`${cInfo.minutes}m`)} (strike #${cInfo.strikes} in 24h, stayed_LOCKED).`);
           }
 
           // Only continue to next candidate if ZERO channel was submitted AND ZERO FLOP was spent
           if (zeroCostNoSubmit && idx + 1 < shortlist.length) {
-            console.log(`[${label}] Zero-cost offer miss on ${chosen.name}; trying next candidate (${idx + 2}/${shortlist.length})...`);
+            console.log(`[${fmtWallet(label)}] ${C.yellow('Zero-cost offer miss')} on ${chosen.name}; trying next candidate (${idx + 2}/${shortlist.length})...`);
             continue;
           }
 
@@ -3536,11 +3700,11 @@ async function cmdSpend(args) {
     if (shouldTriggerClaim && !args['no-auto-claim']) {
       const paidLabels = batchResults.filter((r) => r.ok).map((r) => r.wallet).join(', ');
       if (process.env.FOREGROUND === '1') {
-        console.log(`[HURRY] Running inline smart faucet claim after PAID spend (${paidLabels || 'awaiting_claim'})...`);
+        console.log(`${C.bCyan('[HURRY]')} Running inline smart faucet claim after PAID spend (${fmtWallet(paidLabels || 'awaiting_claim')})...`);
         try {
           await cmdClaim({ send: true, smart: true, quiet: false, 'max-attempts': 6 });
         } catch (e) {
-          console.log(`[HURRY] Inline claim skipped: ${String(e?.message || e).slice(0, 140)}`);
+          console.log(`${C.bYellow('[HURRY]')} Inline claim skipped: ${String(e?.message || e).slice(0, 140)}`);
         }
       } else {
         const cronScript = path.join(BASE_DIR, 'cron-run.sh');
@@ -3552,7 +3716,7 @@ async function cmdSpend(args) {
               env: { ...process.env, FOREGROUND: '0' },
             });
             trigger.unref();
-            console.log(`[HURRY] Triggered immediate multi-wallet faucet claim after PAID spend (${paidLabels || 'awaiting_claim'}).`);
+            console.log(`${C.bCyan('[HURRY]')} Triggered immediate multi-wallet faucet claim after PAID spend (${fmtWallet(paidLabels || 'awaiting_claim')}).`);
           } catch {}
         }
       }
@@ -3601,7 +3765,7 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
       if (/transfer_failed|failed|rejected/i.test(status)) {
         return { outcome: 'failed', reason: status };
       }
-      if (!quiet) console.log(`  [receipt poll ${i + 1}/36] status=${status || 'pending'}, waiting ${waitSec}s...`);
+      if (!quiet) console.log(`  ${C.dim(`[receipt poll ${i + 1}/36]`)} status=${C.cyan(status || 'pending')}, waiting ${waitSec}s...`);
       await sleep(waitSec * 1000);
     } catch {
       await sleep(15000);
@@ -3633,7 +3797,7 @@ async function cmdClaim(args) {
     ]);
     if (directExitIp && allState._lastDirectIp && allState._lastDirectIp !== directExitIp) {
       if (!quiet) {
-        console.log(`Direct egress IP changed (${allState._lastDirectIp} -> ${directExitIp}); using fresh per-IP grant & cooldown bucket.`);
+        console.log(`${C.cyan('Direct egress IP changed')} (${C.dim(allState._lastDirectIp)} -> ${C.bCyan(directExitIp)}); using fresh per-IP grant & cooldown bucket.`);
       }
       allState._lastDirectIp = directExitIp;
       if (send) writeJsonAtomic(CLAIM_STATE_FILE, allState);
@@ -3662,7 +3826,7 @@ async function cmdClaim(args) {
         reason,
       };
       writeRotationState(rotation);
-      console.log(`Rotation: ${fromLabel} ${reason} -> switching next turn to ${next.label}.`);
+      console.log(`${fmtLabel('Rotation:')} ${fmtWallet(fromLabel)} ${reason} -> switching next turn to ${C.bGreen(next.label)}.`);
       return next;
     };
 
@@ -3690,11 +3854,11 @@ async function cmdClaim(args) {
       let activeProxyDisp = redactProxyUrl(activeProxyUrl, activeProxyUrl ? null : directExitIp);
 
       if (!send) {
-        console.log(`[DRY RUN] Would claim async faucet for ${label} (${address}, proxy=${activeProxyDisp}, mode=${isStarterEligible ? `starter ~${starterGrantFlop} FLOP` : 'refill'})`);
-        console.log(`  Current balance: ${before.balanceFlop.toFixed(6)} FLOP | Unclaimed PAID: ${unclaimed.count} (${unclaimed.grossFlop.toFixed(2)} gross / ${unclaimed.minerPaidFlop.toFixed(4)} minerPaid since ${effectiveLastIso || 'start'})`);
-        console.log(`  Wallet 24h on-chain: ${onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h} FLOP (rem=${walletRemaining24h.toFixed(2)})` : 'N/A'} | Proxy IP grants in 24h: ${ipGrants.length}/${ipGrantsPerDay}`);
-        console.log(`  Nonce: ${nonce} (${st.pendingNonce ? 'reusing saved nonce' : 'new epoch ms'}) | Pending receipt: ${st.pendingReceipt ? st.pendingReceipt.slice(0, 18) : 'none'} | hoursSinceLast=${hoursSinceLast.toFixed(1)}h`);
-        console.log(`  Pass --send to execute direct async claim loop (up to ${maxAttempts} attempts).`);
+        console.log(`${C.bCyan('[DRY RUN]')} Would claim async faucet for ${fmtWallet(label)} ${C.dim(`(${address}, proxy=${activeProxyDisp}, mode=${isStarterEligible ? `starter ~${starterGrantFlop} FLOP` : 'refill'})`)}`);
+        console.log(`  ${fmtLabel('Current balance:')} ${fmtBalance(before.balanceFlop, 6)} ${C.dim('|')} ${fmtLabel('Unclaimed PAID:')} ${unclaimed.count > 0 ? C.bGreen(unclaimed.count) : C.dim(unclaimed.count)} (${C.bold(unclaimed.grossFlop.toFixed(2))} gross / ${C.bold(unclaimed.minerPaidFlop.toFixed(4))} minerPaid ${C.dim(`since ${effectiveLastIso || 'start'}`)})`);
+        console.log(`  ${fmtLabel('Wallet 24h on-chain:')} ${onChainGrants ? `${fmtWallet24h(onChainGrants.total24hFlop, walletCap24h, walletRemaining24h)} FLOP (rem=${walletRemaining24h < MIN_FAUCET_ROOM_FLOP ? C.bRed(walletRemaining24h.toFixed(2)) : C.green(walletRemaining24h.toFixed(2))})` : C.dim('N/A')} ${C.dim('|')} ${fmtLabel('Proxy IP grants in 24h:')} ${fmtIpGrants(ipGrants.length, ipGrantsPerDay)}`);
+        console.log(`  ${fmtLabel('Nonce:')} ${C.cyan(nonce)} ${C.dim(`(${st.pendingNonce ? 'reusing saved nonce' : 'new epoch ms'})`)} ${C.dim('|')} ${fmtLabel('Pending receipt:')} ${st.pendingReceipt ? C.yellow(st.pendingReceipt.slice(0, 18)) : C.dim('none')} ${C.dim('|')} hoursSinceLast=${hoursSinceLast.toFixed(1)}h`);
+        console.log(`  Pass ${C.bYellow('--send')} to execute direct async claim loop (up to ${maxAttempts} attempts).`);
         return { ok: true, dryRun: true, wallet: label, address, proxy: activeProxyDisp, nonce };
       }
 
@@ -3718,7 +3882,7 @@ async function cmdClaim(args) {
         recordProxyIpGrant(allState, activeProxyKey, Date.now());
         writeJsonAtomic(CLAIM_STATE_FILE, allState);
         appendHistory({ action: 'claim', status: 'confirmed', wallet: label, address, proxy: activeProxyDisp, nonce, txHash, startBal, endBal, gained });
-        console.log(`FAUCET CLAIM CONFIRMED [${label}] (proxy=${activeProxyDisp}): ${endBal.toFixed(6)} FLOP (+${gained.toFixed(6)} FLOP)${txHash ? ` tx=${txHash}` : ''}`);
+        console.log(`${C.bGreen('FAUCET CLAIM CONFIRMED')} [${fmtWallet(label)}] ${C.dim(`(proxy=${activeProxyDisp})`)}: ${fmtBalance(endBal, 6)} (${C.bGreen(`+${gained.toFixed(6)} FLOP`)})${txHash ? ` tx=${C.cyan(txHash)}` : ''}`);
         return { ok: true, wallet: label, address, proxy: activeProxyDisp, gained, endBal, txHash };
       };
 
@@ -3733,14 +3897,14 @@ async function cmdClaim(args) {
 
       // Reconcile any saved pendingReceipt before posting a new claim
       if (st.pendingReceipt) {
-        console.log(`[SEND] [${label}] Reconciling saved pending receipt ${st.pendingReceipt.slice(0, 18)} (proxy=${activeProxyDisp})...`);
+        console.log(`${C.bMagenta('[SEND]')} [${fmtWallet(label)}] Reconciling saved pending receipt ${C.cyan(st.pendingReceipt.slice(0, 18))} ${C.dim(`(proxy=${activeProxyDisp})`)}...`);
         const pollRes = await pollClaimReceipt(st.pendingReceipt, address, startBal, quiet, activeProxyUrl);
         if (pollRes.outcome === 'granted') {
           allState[address] = { ...st };
           return recordGrant(pollRes.endBal, pollRes.txHash);
         }
         if (pollRes.outcome === 'stale_finalized') {
-          console.log(`[${label}] Saved receipt returned finalized (${pollRes.txHash || 'no-tx'}) with no balance increase after 60s -> treating as already-credited stale receipt, recording nonce ${nonce} completed and rotating!`);
+          console.log(`[${fmtWallet(label)}] ${C.yellow(`Saved receipt returned finalized (${pollRes.txHash || 'no-tx'}) with no balance increase after 60s`)} -> treating as already-credited stale receipt, recording nonce ${nonce} completed and rotating!`);
           markCompletedNonce(nonce);
           nonce = `${Date.now()}${Math.floor(Math.random() * 900) + 100}`;
           allState[address] = { ...allState[address], pendingNonce: nonce };
@@ -3748,14 +3912,14 @@ async function cmdClaim(args) {
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           if (reconcileOnly) return { ok: false, receiptCleared: true, staleFinalized: true, wallet: label, address };
         } else if (pollRes.outcome === 'failed') {
-          console.log(`[${label}] Saved receipt failed (${pollRes.reason}); clearing receipt and rotating nonce.`);
+          console.log(`[${fmtWallet(label)}] ${C.red(`Saved receipt failed (${pollRes.reason})`)}; clearing receipt and rotating nonce.`);
           nonce = `${Date.now()}${Math.floor(Math.random() * 900) + 100}`;
           allState[address] = { ...st, pendingNonce: nonce };
           delete allState[address].pendingReceipt;
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           if (reconcileOnly) return { ok: false, receiptCleared: true, wallet: label, address };
         } else {
-          console.log(`[${label}] Saved receipt still pending; keeping it for next run.`);
+          console.log(`[${fmtWallet(label)}] ${C.yellow('Saved receipt still pending')}; keeping it for next run.`);
           return { ok: true, pending: true, wallet: label, address, receipt: st.pendingReceipt };
         }
       }
@@ -3835,7 +3999,7 @@ async function cmdClaim(args) {
         }
         writeJsonAtomic(CLAIM_STATE_FILE, allState);
         appendHistory({ action: 'claim', status: 'proxy_failover', wallet: label, address, fromProxy: oldDisp, toProxy: activeProxyDisp, cause: causeLabel, cooldownSec });
-        console.log(`PROXY FAILOVER [${label}]: ${oldDisp} hit ${causeLabel} (cooled ${cooldownSec}s) -> switching to spare proxy ${activeProxyDisp} (${proxyFailovers}/${MAX_PROXY_FAILOVERS})...`);
+        console.log(`${C.bYellow('PROXY FAILOVER')} [${fmtWallet(label)}]: ${C.dim(oldDisp)} hit ${C.yellow(causeLabel)} (cooled ${cooldownSec}s) -> switching to spare proxy ${C.cyan(activeProxyDisp)} (${proxyFailovers}/${MAX_PROXY_FAILOVERS})...`);
         return true;
       };
 
@@ -3843,7 +4007,7 @@ async function cmdClaim(args) {
       allState[address] = { ...st, pendingNonce: nonce, startedAt: st.startedAt || new Date().toISOString() };
       writeJsonAtomic(CLAIM_STATE_FILE, allState);
 
-      console.log(`[SEND] [${label}] Direct async faucet claim for ${address} (nonce=${nonce}, startBal=${startBal.toFixed(6)} FLOP, proxy=${activeProxyDisp})...`);
+      console.log(`${C.bMagenta('[SEND]')} [${fmtWallet(label)}] Direct async faucet claim for ${fmtWallet(address)} ${C.dim(`(nonce=${nonce}, startBal=${startBal.toFixed(6)} FLOP, proxy=${activeProxyDisp})`)}...`);
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         // Check on-chain balance first
@@ -3870,7 +4034,7 @@ async function cmdClaim(args) {
           consecutiveNetErrors = 0;
         } catch (err) {
           consecutiveNetErrors++;
-          if (!quiet) console.log(`[attempt ${attempt}/${maxAttempts}] network/proxy error (${activeProxyDisp}, #${consecutiveNetErrors}): ${err.message}`);
+          if (!quiet) console.log(`${C.dim(`[attempt ${attempt}/${maxAttempts}]`)} ${C.yellow('network/proxy error')} (${activeProxyDisp}, #${consecutiveNetErrors}): ${err.message}`);
           if (activeProxyUrl && consecutiveNetErrors >= 2) {
             if (await tryProxyFailover(`proxy_net_err (${err.message.slice(0, 60)})`, 1800)) {
               await sleep(2000);
@@ -3889,7 +4053,7 @@ async function cmdClaim(args) {
             continue;
           }
           appendHistory({ action: 'claim', status: 'cf_1015', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec });
-          console.log(`STOPPING on Cloudflare 1015 edge rate-limit [${label}/${activeProxyDisp}]! Saved proxy cooldown for ${waitSec}s.`);
+          console.log(`${C.bRed('STOPPING on Cloudflare 1015 edge rate-limit')} [${fmtWallet(label)}/${activeProxyDisp}]! Saved proxy cooldown for ${waitSec}s.`);
           return { ok: false, blocked: 'cf_1015', wallet: label, address, proxy: activeProxyDisp, waitSec };
         }
         if (!contentType.includes('json') && /<html|<!doctype|cloudflare/i.test(bodyText.slice(0, 200))) {
@@ -3899,7 +4063,7 @@ async function cmdClaim(args) {
             continue;
           }
           appendHistory({ action: 'claim', status: 'waf_html', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec });
-          console.log(`STOPPING on WAF/HTML block [${label}/${activeProxyDisp}] (HTTP ${status})! Saved proxy cooldown for ${waitSec}s.`);
+          console.log(`${C.bRed('STOPPING on WAF/HTML block')} [${fmtWallet(label)}/${activeProxyDisp}] (${fmtHttpStatus(status)})! Saved proxy cooldown for ${waitSec}s.`);
           return { ok: false, blocked: 'waf_html', wallet: label, address, proxy: activeProxyDisp, waitSec };
         }
 
@@ -3908,7 +4072,7 @@ async function cmdClaim(args) {
         const reason = body.reason || body.error || body.code || null;
         const ra = body.retryAfterSeconds ?? body.retry_after_seconds ?? (retryAfterHeader ? Number(retryAfterHeader) : null);
 
-        if (!quiet) console.log(`[attempt ${attempt}/${maxAttempts}] HTTP ${status} reason=${reason} retryAfter=${ra}`);
+        if (!quiet) console.log(`${C.dim(`[attempt ${attempt}/${maxAttempts}]`)} ${fmtHttpStatus(status)} reason=${reason ? C.yellow(reason) : C.dim('null')} retryAfter=${ra ?? C.dim('null')}`);
 
         if (status === 200 || status === 201 || status === 202) {
           const receipt = body.receipt || body.receiptId || null;
@@ -3921,13 +4085,13 @@ async function cmdClaim(args) {
           if (receipt) {
             allState[address].pendingReceipt = receipt;
             writeJsonAtomic(CLAIM_STATE_FILE, allState);
-            console.log(`CLAIM ACCEPTED [${label}] (HTTP ${status}, receipt=${receipt.slice(0, 18)}, proxy=${activeProxyDisp})! Polling /status...`);
+            console.log(`${C.bGreen('CLAIM ACCEPTED')} [${fmtWallet(label)}] (${fmtHttpStatus(status)}, receipt=${C.cyan(receipt.slice(0, 18))}, proxy=${activeProxyDisp})! Polling /status...`);
             const pollRes = await pollClaimReceipt(receipt, address, startBal, quiet, activeProxyUrl);
             if (pollRes.outcome === 'granted') {
               return recordGrant(pollRes.endBal, pollRes.txHash);
             }
             if (pollRes.outcome === 'stale_finalized') {
-              console.log(`[${label}] Receipt finalized (${pollRes.txHash || 'no-tx'}) with no balance delta after 60s -> marking nonce ${nonce} completed, rotating to fresh nonce and retrying...`);
+              console.log(`[${fmtWallet(label)}] ${C.yellow(`Receipt finalized (${pollRes.txHash || 'no-tx'}) with no balance delta after 60s`)} -> marking nonce ${nonce} completed, rotating to fresh nonce and retrying...`);
               markCompletedNonce(nonce);
               nonce = `${Date.now()}${Math.floor(Math.random() * 900) + 100}`;
               payload = buildPayload(nonce);
@@ -3938,7 +4102,7 @@ async function cmdClaim(args) {
               continue;
             }
             if (pollRes.outcome === 'failed') {
-              console.log(`[${label}] Receipt reported ${pollRes.reason}; rotating nonce and retrying...`);
+              console.log(`[${fmtWallet(label)}] ${C.red(`Receipt reported ${pollRes.reason}`)}; rotating nonce and retrying...`);
               nonce = `${Date.now()}${Math.floor(Math.random() * 900) + 100}`;
               payload = buildPayload(nonce);
               allState[address].pendingNonce = nonce;
@@ -3948,12 +4112,12 @@ async function cmdClaim(args) {
               continue;
             }
             appendHistory({ action: 'claim', status: 'accepted_pending_receipt', wallet: label, address, proxy: activeProxyDisp, nonce, receipt, startBal });
-            console.log(`[${label}] Claim accepted; receipt still pending. Keeping receipt saved for next run.`);
+            console.log(`[${fmtWallet(label)}] ${C.yellow('Claim accepted; receipt still pending.')} Keeping receipt saved for next run.`);
             return { ok: true, pending: true, wallet: label, address, proxy: activeProxyDisp, nonce, receipt };
           }
 
           // Fallback if 202 returned without receipt: poll on-chain balance
-          console.log(`CLAIM ACCEPTED [${label}] (HTTP ${status}, no receipt)! Waiting up to 3m for on-chain balance increase...`);
+          console.log(`${C.bGreen('CLAIM ACCEPTED')} [${fmtWallet(label)}] (${fmtHttpStatus(status)}, no receipt)! Waiting up to 3m for on-chain balance increase...`);
           for (let i = 0; i < 18; i++) {
             await sleep(10000);
             try {
@@ -3965,7 +4129,7 @@ async function cmdClaim(args) {
             } catch {}
           }
           appendHistory({ action: 'claim', status: 'accepted_pending_balance', wallet: label, address, proxy: activeProxyDisp, nonce, startBal });
-          console.log(`[${label}] Claim accepted; balance not yet visible after 3m. Keeping nonce ${nonce} saved for reconciliation.`);
+          console.log(`[${fmtWallet(label)}] ${C.yellow('Claim accepted; balance not yet visible after 3m.')} Keeping nonce ${nonce} saved for reconciliation.`);
           return { ok: true, pending: true, wallet: label, address, proxy: activeProxyDisp, nonce };
         }
 
@@ -3976,7 +4140,7 @@ async function cmdClaim(args) {
           allState[address].pendingNonce = nonce;
           delete allState[address].pendingReceipt;
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
-          console.log(`[${label}] 409 nonce_reused — rotated to fresh nonce ${nonce} and retrying...`);
+          console.log(`[${fmtWallet(label)}] ${C.yellow('409 nonce_reused')} — rotated to fresh nonce ${C.cyan(nonce)} and retrying...`);
           await sleep(3000);
           continue;
         }
@@ -3998,7 +4162,7 @@ async function cmdClaim(args) {
           // 1. Short transient 429 (e.g. burst/sliding window 30-120s): sleep & retry once, then failover proxy quickly if shared IP keeps 429ing
           if (waitSec <= 120 && !isAccountLimit && !isDailyIpCap) {
             transient429Count++;
-            console.log(`HTTP 429 transient [${label}/${activeProxyDisp}] (attempt ${attempt}/${maxAttempts}, #${transient429Count}): reason=${reason} wait=${waitSec}s body=${bodySnippet}`);
+            console.log(`${C.bYellow('HTTP 429 transient')} [${fmtWallet(label)}/${activeProxyDisp}] (attempt ${attempt}/${maxAttempts}, #${transient429Count}): reason=${reason} wait=${waitSec}s ${C.dim(`body=${bodySnippet}`)}`);
             if (transient429Count <= 1 && attempt < maxAttempts) {
               await sleep((waitSec + 1 + Math.random() * 2) * 1000);
               continue;
@@ -4012,13 +4176,13 @@ async function cmdClaim(args) {
           // 2. Proxy IP / IP-range limit (e.g. shared proxy IP already used by someone else): cool down proxy & failover to spare proxy!
           if (!isAccountLimit && (isIpLimit || isDailyIpCap || activeProxyUrl)) {
             const coolSec = isDailyIpCap ? Math.max(waitSec, 1800) : waitSec;
-            console.log(`HTTP 429 proxy/IP limit [${label}/${activeProxyDisp}]: reason=${reason} wait=${coolSec}s${nextIso ? ` next=${nextIso}` : ''} body=${bodySnippet}`);
+            console.log(`${C.bYellow('HTTP 429 proxy/IP limit')} [${fmtWallet(label)}/${activeProxyDisp}]: reason=${reason} wait=${coolSec}s${nextIso ? ` next=${nextIso}` : ''} ${C.dim(`body=${bodySnippet}`)}`);
             if (await tryProxyFailover(`429 ${reason || 'ip_limit'}`, coolSec)) {
               await sleep(3000);
               continue;
             }
             appendHistory({ action: 'claim', status: 'rate_limited', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec: coolSec, nextIso, isIpLimit: true, reason, body: bodySnippet });
-            console.log(`STOPPING on 429 proxy/IP limit [${label}/${activeProxyDisp}] (no spare proxies left)! Saved proxy cooldown for ${coolSec}s.`);
+            console.log(`${C.bRed('STOPPING on 429 proxy/IP limit')} [${fmtWallet(label)}/${activeProxyDisp}] (no spare proxies left)! Saved proxy cooldown for ${coolSec}s.`);
             return { ok: false, blocked: 'rate_limited', wallet: label, address, proxy: activeProxyDisp, waitSec: coolSec, isIpLimit: true, reason };
           }
 
@@ -4026,7 +4190,7 @@ async function cmdClaim(args) {
           allState[address].rateLimitedUntil = Date.now() + waitSec * 1000;
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           appendHistory({ action: 'claim', status: 'rate_limited', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec, nextIso, isIpLimit: false, reason, body: bodySnippet });
-          console.log(`STOPPING IMMEDIATELY on 429 wallet limit [${label}/${activeProxyDisp}]! Saved wallet cooldown for ${waitSec}s${nextIso ? ` (next=${nextIso})` : ''} body=${bodySnippet}`);
+          console.log(`${C.bRed('STOPPING IMMEDIATELY on 429 wallet limit')} [${fmtWallet(label)}/${activeProxyDisp}]! Saved wallet cooldown for ${waitSec}s${nextIso ? ` (next=${nextIso})` : ''} ${C.dim(`body=${bodySnippet}`)}`);
           return { ok: false, blocked: 'rate_limited', wallet: label, address, proxy: activeProxyDisp, waitSec, isIpLimit: false, reason };
         }
 
@@ -4041,7 +4205,7 @@ async function cmdClaim(args) {
           }
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           appendHistory({ action: 'claim', status: `http_${status}`, wallet: label, address, proxy: activeProxyDisp, nonce, reason, body: bodyText.slice(0, 200) });
-          console.log(`STOPPING on HTTP ${status} [${label}] (${reason}): ${bodyText.slice(0, 300)}`);
+          console.log(`${C.bRed(`STOPPING on HTTP ${status}`)} [${fmtWallet(label)}] (${C.yellow(reason)}): ${C.dim(bodyText.slice(0, 300))}`);
           return { ok: false, wallet: label, address, status, reason };
         }
 
@@ -4050,7 +4214,7 @@ async function cmdClaim(args) {
           allState._globalCooldownUntil = Date.now() + waitSec * 1000;
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           appendHistory({ action: 'claim', status: 'faucet_low_balance', wallet: label, address, nonce, waitSec });
-          console.log(`STOPPING on HTTP ${status} (${reason}): faucet wallet underfunded; saved global cooldown for ${waitSec}s.`);
+          console.log(`${C.bRed(`STOPPING on HTTP ${status} (${reason})`)}: faucet wallet underfunded; saved global cooldown for ${waitSec}s.`);
           return { ok: false, blocked: 'low_balance', wallet: label, address, waitSec };
         }
 
@@ -4060,7 +4224,7 @@ async function cmdClaim(args) {
       }
 
       appendHistory({ action: 'claim', status: 'max_attempts_reached', wallet: label, address, proxy: activeProxyDisp, nonce, maxAttempts });
-      console.log(`[${label}] Reached ${maxAttempts} attempts; saved nonce ${nonce} for next run.`);
+      console.log(`[${fmtWallet(label)}] ${C.yellow(`Reached ${maxAttempts} attempts`)}; saved nonce ${C.cyan(nonce)} for next run.`);
       return { ok: false, wallet: label, address, reason: 'max_attempts_reached', nonce };
     };
 
@@ -4116,7 +4280,7 @@ async function cmdClaim(args) {
     if (allState._globalCooldownUntil && Date.now() < allState._globalCooldownUntil) {
       const remMin = ((allState._globalCooldownUntil - Date.now()) / 60000).toFixed(1);
       const msg = `Global faucet cooldown until ${new Date(allState._globalCooldownUntil).toISOString()} (${remMin}m remaining). Stopping safely.`;
-      if (!quiet) console.log(msg);
+      if (!quiet) console.log(fmtNoticeMsg(msg));
       return { ok: false, blocked: 'rate_limited', msg };
     }
 
@@ -4129,7 +4293,7 @@ async function cmdClaim(args) {
     const skipped = [];
     for (let idx = 0; idx < orderedPaths.length; idx++) {
       if (send && claimedResults.length > 0 && (Date.now() - runStartMs) > MAX_SWEEP_MS) {
-        if (!quiet) console.log(`Claim sweep reached 18m budget after ${claimedResults.length} wallet(s); remaining wallets will run on next tick.`);
+        if (!quiet) console.log(C.yellow(`Claim sweep reached 18m budget after ${claimedResults.length} wallet(s); remaining wallets will run on next tick.`));
         break;
       }
       if (allState._globalCooldownUntil && Date.now() < allState._globalCooldownUntil) break;
@@ -4159,7 +4323,7 @@ async function cmdClaim(args) {
       if (onChainGrants && walletRemaining24h < MIN_FAUCET_ROOM_FLOP) {
         const msg = `Wallet ${label} rolling 24h faucet cap reached on-chain (${onChainGrants.total24hFlop}/${walletCap24h} FLOP, rem=${walletRemaining24h.toFixed(2)}). Next +${onChainGrants.nextRoomFlop} FLOP slot at ${onChainGrants.nextRoomAt}.`;
         if (!quiet && orderedPaths.length > 1) {
-          console.log(`[ROTATE] ${msg} Switching to next wallet...`);
+          console.log(`${C.bCyan('[ROTATE]')} ${msg} Switching to next wallet...`);
         }
         if (isActiveSecondary) advanceSecondaryRotation(address, label, '24h cap reached');
         skipped.push({ label, address, blocked: 'wallet_24h_cap', onChainGrants, nextRoomAt: onChainGrants.nextRoomAt, msg });
@@ -4264,7 +4428,7 @@ async function cmdClaim(args) {
             writeJsonAtomic(CLAIM_STATE_FILE, allState);
           }
           if (!quiet || !send) {
-            console.log(`Proxy pool: switched [${label}] from cooled/capped ${oldDisp} to spare proxy ${proxyDisp}.`);
+            console.log(`${C.cyan('Proxy pool:')} switched [${fmtWallet(label)}] from cooled/capped ${C.dim(oldDisp)} to spare proxy ${C.green(proxyDisp)}.`);
           }
         }
       } else if (!ignoreIpCap && ipGrants.length > 0 && (proxyMap._pool?.length || 0) > 1) {
@@ -4290,7 +4454,7 @@ async function cmdClaim(args) {
             writeJsonAtomic(CLAIM_STATE_FILE, allState);
           }
           if (!quiet || !send) {
-            console.log(`Proxy balance: rotated [${label}] from ${oldDisp} to fresher proxy ${proxyDisp} (${ipGrants.length}/${ipGrantsPerDay} grants).`);
+            console.log(`${C.cyan('Proxy balance:')} rotated [${fmtWallet(label)}] from ${C.dim(oldDisp)} to fresher proxy ${C.green(proxyDisp)} (${fmtIpGrants(ipGrants.length, ipGrantsPerDay)} grants).`);
           }
         }
       }
@@ -4300,7 +4464,7 @@ async function cmdClaim(args) {
         const remMin = ((proxyCoolUntil - curNowMs) / 60000).toFixed(1);
         const capStr = onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A';
         const msg = `Proxy/IP cooldown (${label}/${proxyDisp}) until ${new Date(proxyCoolUntil).toISOString()} (${remMin}m remaining).`;
-        console.log(`[MANUAL CLAIM NEEDED] ${label} (${address}): unclaimed=${unclaimed.grossFlop.toFixed(2)} FLOP (~+${claimDecision.estRefillFlop} FLOP, 24h=${capStr}) — all local proxies cooled (${remMin}m); claim from another machine.`);
+        console.log(`${C.bYellow('[MANUAL CLAIM NEEDED]')} ${fmtWallet(label)} ${C.dim(`(${address})`)}: unclaimed=${C.yellow(`${unclaimed.grossFlop.toFixed(2)} FLOP`)} (${C.bGreen(`~+${claimDecision.estRefillFlop} FLOP`)}, 24h=${capStr}) — all local proxies cooled (${remMin}m); claim from another machine.`);
         if (isActiveSecondary && rotation.stage === 'claim') advanceSecondaryRotation(address, label, 'proxy cooldown');
         skipped.push({ label, address, blocked: 'rate_limited', msg });
         continue;
@@ -4312,14 +4476,14 @@ async function cmdClaim(args) {
         const nextAt = new Date(oldest + 86400000).toISOString();
         const capStr = onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A';
         const msg = `IP daily grant cap reached for ${label} (${proxyDisp}: ${ipGrants.length}/${ipGrantsPerDay} in last 24h). Next slot around ${nextAt}.`;
-        console.log(`[MANUAL CLAIM NEEDED] ${label} (${address}): unclaimed=${unclaimed.grossFlop.toFixed(2)} FLOP (~+${claimDecision.estRefillFlop} FLOP, 24h=${capStr}) — all local proxies at ${ipGrants.length}/${ipGrantsPerDay} daily cap (next ${nextAt}); claim from another machine.`);
+        console.log(`${C.bYellow('[MANUAL CLAIM NEEDED]')} ${fmtWallet(label)} ${C.dim(`(${address})`)}: unclaimed=${C.yellow(`${unclaimed.grossFlop.toFixed(2)} FLOP`)} (${C.bGreen(`~+${claimDecision.estRefillFlop} FLOP`)}, 24h=${capStr}) — all local proxies at ${fmtIpGrants(ipGrants.length, ipGrantsPerDay)} daily cap (next ${C.dim(nextAt)}); claim from another machine.`);
         if (isActiveSecondary && rotation.stage === 'claim') advanceSecondaryRotation(address, label, 'proxy IP cap reached');
         skipped.push({ label, address, blocked: 'ip_cap', nextAt, msg });
         continue;
       }
 
       if (idx > 0 && (!quiet || !send)) {
-        console.log(`Rotation: selected ${label} (${address}, proxy=${proxyDisp}) for faucet claim (wallet24h=${onChainGrants ? `${onChainGrants.total24hFlop}/${walletCap24h}` : 'N/A'}).`);
+        console.log(`${fmtLabel('Rotation:')} selected ${fmtWallet(label)} ${C.dim(`(${address}, proxy=${proxyDisp})`)} for faucet claim (wallet24h=${onChainGrants ? fmtWallet24h(onChainGrants.total24hFlop, walletCap24h, walletRemaining24h) : C.dim('N/A')}).`);
       }
 
       const res = await runClaimForWallet({
@@ -4362,7 +4526,7 @@ async function cmdClaim(args) {
     const allWalletCapped = skipped.length > 0 && skipped.every((s) => s.blocked === 'wallet_24h_cap');
     if (allWalletCapped) {
       if (orderedPaths.length === 1) {
-        if (!quiet) console.log(skipped[0].msg);
+        if (!quiet) console.log(fmtNoticeMsg(skipped[0].msg));
         return { ok: false, blocked: 'wallet_24h_cap', msg: skipped[0].msg, nextRoomAt: skipped[0].nextRoomAt };
       }
       const earliest = findEarliestNextRoom(skipped);
@@ -4370,12 +4534,12 @@ async function cmdClaim(args) {
         ? ` Earliest slot: ${earliest.label} (+${earliest.onChainGrants.nextRoomFlop} FLOP @ ${earliest.onChainGrants.nextRoomAt}).`
         : '';
       const msg = `All ${skipped.length} wallets reached rolling 24h faucet cap (${walletCap24h}/${walletCap24h} FLOP).${nextDesc}`;
-      if (!quiet) console.log(msg);
+      if (!quiet) console.log(fmtNoticeMsg(msg));
       return { ok: false, blocked: 'wallet_24h_cap', msg, nextRoomAt: earliest?.onChainGrants?.nextRoomAt || null };
     }
 
     const primarySkip = skipped.find((s) => s.blocked !== 'wallet_24h_cap') || skipped[0];
-    if (primarySkip && !quiet) console.log(primarySkip.msg);
+    if (primarySkip && !quiet) console.log(fmtNoticeMsg(primarySkip.msg));
     return {
       ok: false,
       blocked: primarySkip?.blocked || 'no_eligible_wallet',
@@ -4455,7 +4619,7 @@ async function cmdReclaim(args) {
     if (!activeTargets.length) {
       if (!quiet) {
         const desc = targets.length === 1 ? targets[0].address : `${targets.length} wallets (${targets.map((t) => t.label).join(', ')})`;
-        console.log(`RECLAIM (${desc}): no open/pendingAck/settling channels found.`);
+        console.log(`${fmtBanner('RECLAIM')} ${C.dim(`(${desc})`)}: ${C.green('no open/pendingAck/settling channels found.')}`);
       }
       return { ok: true, closed: 0, results: [] };
     }
@@ -4545,7 +4709,7 @@ async function cmdReclaim(args) {
           results.push({ wallet: label, address, channel: id, state, call, escrowFlop, feeEstFlop: Number(feeEstFlop.toFixed(4)), mult: Number(mult.toFixed(2)), ok: false, code: 'DEFER_HIGH_GAS' });
           if (!quiet && !send) {
             const feePct = escrowFlop > 0 ? ((feeEstFlop / escrowFlop) * 100).toFixed(0) : '?';
-            console.log(`[DEFER] [${label}] ${id.slice(0, 14)}... escrow=${escrowFlop.toFixed(2)} FLOP deferred at ${mult.toFixed(1)}x gas (fee=${feeEstFlop.toFixed(2)} FLOP = ${feePct}% of escrow; waits for <=${maxReclaimMult}x or pass --force)`);
+            console.log(`${C.bYellow('[DEFER]')} [${fmtWallet(label)}] ${C.cyan(`${id.slice(0, 14)}...`)} escrow=${C.bold(`${escrowFlop.toFixed(2)} FLOP`)} deferred at ${fmtFeeMult(mult, 1)} gas (fee=${feeEstFlop.toFixed(2)} FLOP = ${feePct}% of escrow; waits for <=${maxReclaimMult}x or pass --force)`);
           }
           continue;
         }
@@ -4554,7 +4718,7 @@ async function cmdReclaim(args) {
           results.push({ wallet: label, address, channel: id, state, call, escrowFlop, freeBalFlop: Number(freeBalFlop.toFixed(4)), minFreeForTx: Number(minFreeForTx.toFixed(4)), mult: Number(mult.toFixed(2)), ok: false, code: 'WAIT_LOW_GAS_BAL' });
           if (!quiet) {
             const neededMult = ((freeBalFlop - EXISTENTIAL_DEPOSIT_FLOP) / (BASE_TIMEOUT_FEE_FLOP * 1.06)).toFixed(1);
-            console.log(`RECLAIM GAS GUARD [${label}]: free=${freeBalFlop.toFixed(4)} FLOP < txFee(${feeEstFlop.toFixed(4)} * 1.06 + ${EXISTENTIAL_DEPOSIT_FLOP})=${minFreeForTx.toFixed(4)} FLOP at ${mult.toFixed(1)}x (will unlock when gas <= ${neededMult}x).`);
+            console.log(`${C.bRed('RECLAIM GAS GUARD')} [${fmtWallet(label)}]: free=${fmtBalance(freeBalFlop, 4)} < txFee(${feeEstFlop.toFixed(4)} * 1.06 + ${EXISTENTIAL_DEPOSIT_FLOP})=${minFreeForTx.toFixed(4)} FLOP at ${fmtFeeMult(mult, 1)} (will unlock when gas <= ${neededMult}x).`);
           }
           continue;
         }
@@ -4562,7 +4726,7 @@ async function cmdReclaim(args) {
         if (!send) {
           const entry = { wallet: label, address, channel: id, state, call, escrowFlop, feeEstFlop: Number(feeEstFlop.toFixed(4)), mult: Number(mult.toFixed(2)), blocksLeft, ok: true, dryRun: true };
           results.push(entry);
-          if (!quiet) console.log(`[DRY RUN] [${label}] Would call computeChannel.${call}(${id.slice(0, 14)}...) state=${state} escrow=${escrowFlop.toFixed(4)} FLOP feeEst=${feeEstFlop.toFixed(4)} FLOP (net +${(escrowFlop - feeEstFlop).toFixed(2)} FLOP)`);
+          if (!quiet) console.log(`${C.bCyan('[DRY RUN]')} [${fmtWallet(label)}] Would call computeChannel.${C.bold(call)}(${C.cyan(`${id.slice(0, 14)}...`)}) state=${C.yellow(state)} escrow=${C.bold(`${escrowFlop.toFixed(4)} FLOP`)} feeEst=${feeEstFlop.toFixed(4)} FLOP (${C.bGreen(`net +${(escrowFlop - feeEstFlop).toFixed(2)} FLOP`)})`);
           continue;
         }
 
@@ -4618,9 +4782,9 @@ async function cmdReclaim(args) {
           } else if (freeBalFlop !== null) {
             freeBalFlop = Math.max(0, freeBalFlop - feeEstFlop);
           }
-          console.log(`RECLAIMED [${label}] ${id.slice(0, 14)}... via ${call} (~${escrowFlop.toFixed(4)} FLOP, fee~${feeEstFlop.toFixed(2)} @ ${mult.toFixed(1)}x) tx=${txRes.txHash}`);
+          console.log(`${C.bGreen('RECLAIMED')} [${fmtWallet(label)}] ${C.cyan(`${id.slice(0, 14)}...`)} via ${C.bold(call)} (${C.bGreen(`~${escrowFlop.toFixed(4)} FLOP`)}, fee~${feeEstFlop.toFixed(2)} @ ${fmtFeeMult(mult, 1)}) tx=${C.cyan(txRes.txHash)}`);
         } else if (!quiet || !['NOT_EXPIRED', 'NOT_DUE'].includes(txRes.code)) {
-          console.log(`RECLAIM [${label}] ${id.slice(0, 14)}... ${call} -> ${txRes.code}: ${txRes.message || ''}`);
+          console.log(`${C.yellow('RECLAIM')} [${fmtWallet(label)}] ${C.cyan(`${id.slice(0, 14)}...`)} ${call} -> ${C.bRed(txRes.code)}: ${txRes.message || ''}`);
         }
       }
     }
@@ -4632,9 +4796,9 @@ async function cmdReclaim(args) {
       const waitLowBal = results.filter((r) => r.code === 'WAIT_LOW_GAS_BAL').length;
       const eligible = results.filter((r) => r.dryRun).length;
       if (!send) {
-        console.log(`RECLAIM [DRY RUN]: wallets=${activeTargets.length}/${targets.length} checked=${totalChecked} eligible=${eligible} deferredHighGas=${deferredHighGas} waitLowBal=${waitLowBal} notDue=${notDue} skippedFee=${skippedFee} (feeEst=${feeEstFlop.toFixed(4)} FLOP @ ${mult.toFixed(1)}x, maxReclaimMult=${maxReclaimMult}x)`);
+        console.log(`${fmtBanner('RECLAIM')} ${C.bCyan('[DRY RUN]')}: wallets=${activeTargets.length}/${targets.length} checked=${C.bold(totalChecked)} eligible=${eligible > 0 ? C.bGreen(eligible) : C.dim(eligible)} deferredHighGas=${deferredHighGas > 0 ? C.yellow(deferredHighGas) : C.dim(deferredHighGas)} waitLowBal=${waitLowBal > 0 ? C.red(waitLowBal) : C.dim(waitLowBal)} notDue=${C.dim(notDue)} skippedFee=${C.dim(skippedFee)} ${C.dim(`(feeEst=${feeEstFlop.toFixed(4)} FLOP @ `)}${fmtFeeMult(mult, 1)}${C.dim(`, maxReclaimMult=${maxReclaimMult}x)`)}`);
       } else {
-        console.log(`RECLAIM DONE: wallets=${activeTargets.length}/${targets.length} checked=${totalChecked} closed=${closedCount} (~${reclaimedFlop.toFixed(4)} FLOP) deferredHighGas=${deferredHighGas} waitLowBal=${waitLowBal} notDue=${notDue} skippedFee=${skippedFee}`);
+        console.log(`${C.bGreen('RECLAIM DONE')}: wallets=${activeTargets.length}/${targets.length} checked=${C.bold(totalChecked)} closed=${closedCount > 0 ? C.bGreen(closedCount) : C.dim(closedCount)} (${C.bGreen(`~${reclaimedFlop.toFixed(4)} FLOP`)}) deferredHighGas=${deferredHighGas > 0 ? C.yellow(deferredHighGas) : C.dim(deferredHighGas)} waitLowBal=${waitLowBal > 0 ? C.red(waitLowBal) : C.dim(waitLowBal)} notDue=${C.dim(notDue)} skippedFee=${C.dim(skippedFee)}`);
       }
     }
 
@@ -4723,14 +4887,17 @@ async function cmdProxyCheck(args) {
   if (args.json) {
     console.log(JSON.stringify({ proxyScope, wallets: checks, sharedIps: Object.fromEntries(sharedIps) }, null, 2));
   } else {
-    console.log(`=== FLOP PROXY CHECK (scope=${proxyScope}) ===`);
+    console.log(fmtBanner(`=== FLOP PROXY CHECK (scope=${proxyScope}) ===`));
+    const sep = C.dim('|');
     for (const c of checks) {
-      const status = c.faucetOk ? 'OK' : `FAIL (${c.error || 'unreachable'})`;
-      console.log(`  ${c.index}. ${c.wallet.padEnd(10)} | ${c.address} | proxy=${c.proxy.padEnd(28)} | exitIp=${(c.exitIp || 'N/A').padEnd(16)} | faucet=${status} (${c.ms}ms)`);
+      const status = c.faucetOk ? C.bGreen('OK') : C.bRed(`FAIL (${c.error || 'unreachable'})`);
+      const proxyStr = c.configured ? C.blue(c.proxy.padEnd(28)) : C.yellow(c.proxy.padEnd(28));
+      const exitIpStr = c.exitIp ? C.cyan(c.exitIp.padEnd(16)) : C.dim('N/A'.padEnd(16));
+      console.log(`  ${C.dim(`${String(c.index).padStart(2)}.`)} ${fmtWallet(c.wallet.padEnd(10))} ${sep} ${C.dim(c.address)} ${sep} proxy=${proxyStr} ${sep} exitIp=${exitIpStr} ${sep} faucet=${status} (${fmtMs(c.ms)})`);
     }
     if (sharedIps.length) {
       for (const [ip, list] of sharedIps) {
-        console.log(`WARNING: ${list.join(', ')} share exit IP ${ip} (faucet enforces 3 grants/24h per IP). Assign separate proxies in proxies.txt, proxies.json, or FLOP_PROXIES.`);
+        console.log(`${C.bYellow('WARNING:')} ${fmtWallet(list.join(', '))} share exit IP ${C.bRed(ip)} (faucet enforces 3 grants/24h per IP). Assign separate proxies in proxies.txt, proxies.json, or FLOP_PROXIES.`);
       }
     }
   }
@@ -4768,59 +4935,60 @@ async function main() {
   if (cmd === 'proxy-refresh') return await cmdProxyRefresh(args);
   if (cmd === 'cycle') return await cmdCycle(args);
 
-  console.log(`FLOP Testnet Farming Operator CLI
-Commands:
-  audit                      Read-only balance, REST channels, vouchers, proxies & faucet status (all wallets by default)
-  proxy-check                Test each wallet's configured proxy, exit IP, and faucet reachability
-  proxy-refresh              Fetch & verify working free proxies from proxifly + proxyscrape into state/free-proxies.json
-    --sample <N>             Unique /16 subnets to test (default: 200)
-    --target <N>             Target working proxies to cache (default: 20)
-  spend [--send]             10-gate discovery + sr25519 info-proof + direct /session/offer SDK session (DRY RUN without --send)
-    --parallel <N>           Max concurrent wallets per multi-wallet spend run (default: 3 when proxy-scope=faucet)
-    --escrow <N>             Exact escrow in FLOP (default: miner floor + 0.05, min 0.50, cap 1.50)
-    --min-escrow <N>         Min channel escrow in FLOP (default: 0.50, exact faucet 2x refill min)
-    --max-escrow <N>         Max miner floor / escrow ceiling in FLOP (default: 1.50)
-    --turns <N>              Growing-context multi-turn count per channel (default: 12)
-    --max-allowance-wait <s> Max seconds to wait for calibrated Gn allowance before closing (default: 900)
-    --max-fee-mult <N>       Max fee multiplier ceiling passed to SDK (default: 110)
-    --via <offer|auto|force> Channel open mode (default: offer)
-    --min-offers <N>         Min simultaneous offers on miner (default: 2)
-    --min-reliability <pct>  Min all-time on-chain settled reliability % (default: 55)
-    --min-live-winrate <pct> Min live recent-100-channel settlement rate % (default: 55; 0 to disable)
-    --max-duration <sec>     Channel max duration in seconds for force/auto open (default: 10800)
-    --max-tokens <N>         Max completion tokens per turn (default: 1024)
-    --skip-proof             Fallback to /health probe instead of /session/info-proof
-    --serialize-starters     Limit fragile/starter wallets (<8 FLOP or 0 PAID) to 1 per parallel batch
-    --strict-starter-gate    Hard-skip fragile/starter wallets unless a strict starter miner matches
-    --ignore-cooldown        Bypass 30m channel age gate (not recommended)
-    --no-auto-claim          Skip immediate detached faucet claim after a PAID spend
-  claim [--send]             Direct async faucet refill sweep with saved nonce, receipt polling & proxy failover (DRY RUN without --send)
-    --smart                  Smart mode (auto-hurries when proxy pool >= 2 IPs; pass --batch to hold for larger batches)
-    --hurry                  Always claim immediately after any qualifying PAID spend
-    --batch                  Force smart batching even when using a proxy pool
-    --no-rotation            Only claim for the wallet loaded from .env (FLOP_KEYSTORE), disabling wallet rotation
-    --single-wallet          Stop after claiming the first eligible wallet instead of sweeping all eligible wallets
-    --no-free-proxies        Disable proxifly + proxyscrape Tier-2 free proxy fallback
-    --ignore-ip-cap          Bypass local per-IP 24h grant cap and local proxy cooldown checks
-    --max-attempts <N>       Max 503 retries per run (default: 45)
-  reclaim [--send]           Sweep expired open/pendingAck/settling channels across all wallets (DRY RUN without --send)
-    --channel <0x...>        Reclaim a single channel ID
-    --max-reclaim-mult <N>   Defer small escrows (<4x fee or <3 FLOP net) when fee multiplier > N (default: 45)
-    --force                  Bypass fee-vs-escrow and high-gas deferral guards
-    --anyway                 Bypass NOT_DUE block deadline guard
-  cycle [--send]             Run reclaim, then spend, then claim if a channel settled PAID
-Global flags:
-  --keystore <path>          Single keystore JSON (disables multi-wallet rotation)
-  --keystores <p1,p2,...>    Ordered comma-separated wallet list (default: FLOP_KEYSTORES or key.json + 2.json, 3.json, ...)
-  --proxy <url>              Single proxy override (http/https/socks4/socks5/socks5h, or host:port:user:pass)
-  --proxies <p1,p2,...>      Comma-separated proxies matching wallet order (or use proxies.txt, proxies.json, FLOP_PROXIES)
-  --proxy-scope <faucet|all> Route faucet only (faucet, default for fast miner inference) or faucet+miner sessions (all)
-  --password-env <VAR>       Password env var (default: FLOP_KEY_PASSWORD)
-  --quiet                    Suppress routine logs (cron-friendly)
-  --json                     JSON output (audit, proxy-check, proxy-refresh)`);
+  console.log(`${fmtBanner('FLOP Testnet Farming Operator CLI')}
+${C.bold('Commands:')}
+  ${C.bGreen('audit')}                      Read-only balance, REST channels, vouchers, proxies & faucet status (all wallets by default)
+  ${C.bGreen('proxy-check')}                Test each wallet's configured proxy, exit IP, and faucet reachability
+  ${C.bGreen('proxy-refresh')}              Fetch & verify working free proxies from proxifly + proxyscrape into state/free-proxies.json
+    ${C.cyan('--sample <N>')}             Unique /16 subnets to test (default: 200)
+    ${C.cyan('--target <N>')}             Target working proxies to cache (default: 20)
+  ${C.bGreen('spend')} ${C.yellow('[--send]')}             10-gate discovery + sr25519 info-proof + direct /session/offer SDK session (DRY RUN without --send)
+    ${C.cyan('--parallel <N>')}           Max concurrent wallets per multi-wallet spend run (default: 3 when proxy-scope=faucet)
+    ${C.cyan('--escrow <N>')}             Exact escrow in FLOP (default: miner floor + 0.05, min 0.50, cap 1.50)
+    ${C.cyan('--min-escrow <N>')}         Min channel escrow in FLOP (default: 0.50, exact faucet 2x refill min)
+    ${C.cyan('--max-escrow <N>')}         Max miner floor / escrow ceiling in FLOP (default: 1.50)
+    ${C.cyan('--turns <N>')}              Growing-context multi-turn count per channel (default: 12)
+    ${C.cyan('--max-allowance-wait <s>')} Max seconds to wait for calibrated Gn allowance before closing (default: 900)
+    ${C.cyan('--max-fee-mult <N>')}       Max fee multiplier ceiling passed to SDK (default: 110)
+    ${C.cyan('--via <offer|auto|force>')} Channel open mode (default: offer)
+    ${C.cyan('--min-offers <N>')}         Min simultaneous offers on miner (default: 2)
+    ${C.cyan('--min-reliability <pct>')}  Min all-time on-chain settled reliability % (default: 55)
+    ${C.cyan('--min-live-winrate <pct>')} Min live recent-100-channel settlement rate % (default: 55; 0 to disable)
+    ${C.cyan('--max-duration <sec>')}     Channel max duration in seconds for force/auto open (default: 10800)
+    ${C.cyan('--max-tokens <N>')}         Max completion tokens per turn (default: 1024)
+    ${C.cyan('--skip-proof')}             Fallback to /health probe instead of /session/info-proof
+    ${C.cyan('--serialize-starters')}     Limit fragile/starter wallets (<8 FLOP or 0 PAID) to 1 per parallel batch
+    ${C.cyan('--strict-starter-gate')}    Hard-skip fragile/starter wallets unless a strict starter miner matches
+    ${C.cyan('--ignore-cooldown')}        Bypass 30m channel age gate (not recommended)
+    ${C.cyan('--no-auto-claim')}          Skip immediate detached faucet claim after a PAID spend
+  ${C.bGreen('claim')} ${C.yellow('[--send]')}             Direct async faucet refill sweep with saved nonce, receipt polling & proxy failover (DRY RUN without --send)
+    ${C.cyan('--smart')}                  Smart mode (auto-hurries when proxy pool >= 2 IPs; pass --batch to hold for larger batches)
+    ${C.cyan('--hurry')}                  Always claim immediately after any qualifying PAID spend
+    ${C.cyan('--batch')}                  Force smart batching even when using a proxy pool
+    ${C.cyan('--no-rotation')}            Only claim for the wallet loaded from .env (FLOP_KEYSTORE), disabling wallet rotation
+    ${C.cyan('--single-wallet')}          Stop after claiming the first eligible wallet instead of sweeping all eligible wallets
+    ${C.cyan('--no-free-proxies')}        Disable proxifly + proxyscrape Tier-2 free proxy fallback
+    ${C.cyan('--ignore-ip-cap')}          Bypass local per-IP 24h grant cap and local proxy cooldown checks
+    ${C.cyan('--max-attempts <N>')}       Max 503 retries per run (default: 45)
+  ${C.bGreen('reclaim')} ${C.yellow('[--send]')}           Sweep expired open/pendingAck/settling channels across all wallets (DRY RUN without --send)
+    ${C.cyan('--channel <0x...>')}        Reclaim a single channel ID
+    ${C.cyan('--max-reclaim-mult <N>')}   Defer small escrows (<4x fee or <3 FLOP net) when fee multiplier > N (default: 45)
+    ${C.cyan('--force')}                  Bypass fee-vs-escrow and high-gas deferral guards
+    ${C.cyan('--anyway')}                 Bypass NOT_DUE block deadline guard
+  ${C.bGreen('cycle')} ${C.yellow('[--send]')}             Run reclaim, then spend, then claim if a channel settled PAID
+${C.bold('Global flags:')}
+  ${C.cyan('--keystore <path>')}          Single keystore JSON (disables multi-wallet rotation)
+  ${C.cyan('--keystores <p1,p2,...>')}    Ordered comma-separated wallet list (default: FLOP_KEYSTORES or key.json + 2.json, 3.json, ...)
+  ${C.cyan('--proxy <url>')}              Single proxy override (http/https/socks4/socks5/socks5h, or host:port:user:pass)
+  ${C.cyan('--proxies <p1,p2,...>')}      Comma-separated proxies matching wallet order (or use proxies.txt, proxies.json, FLOP_PROXIES)
+  ${C.cyan('--proxy-scope <faucet|all>')} Route faucet only (faucet, default for fast miner inference) or faucet+miner sessions (all)
+  ${C.cyan('--password-env <VAR>')}       Password env var (default: FLOP_KEY_PASSWORD)
+  ${C.cyan('--color / --no-color')}       Force-enable or disable ANSI colored output (auto-enabled on TTY; respects NO_COLOR/FORCE_COLOR)
+  ${C.cyan('--quiet')}                    Suppress routine logs (cron-friendly)
+  ${C.cyan('--json')}                     JSON output (audit, proxy-check, proxy-refresh)`);
 }
 
 main().catch((err) => {
-  console.error(`FATAL: ${err.message}`);
+  console.error(`${C.errRed('FATAL:')} ${err.message}`);
   process.exit(1);
 });
