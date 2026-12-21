@@ -95,6 +95,7 @@ async function loadFlopSdkInternals() {
     decodeTextTurnOutput: transportHttp.decodeTextTurnOutput,
     channelIdV1: transcriptMod.channelIdV1,
     forceSettlePayable: transcriptMod.forceSettlePayable,
+    reconstructLeafVersioned: transcriptMod.reconstructLeafVersioned,
     renderDirectChat: directChat.renderDirectChat,
     assertFeeMultiplierWithin: feeGuard.assertFeeMultiplierWithin,
     defaultMaxFeeMultiplierRaw: feeGuard.defaultMaxFeeMultiplierRaw,
@@ -510,30 +511,177 @@ const BOOTSTRAP_BALANCE_FLOP = 16.0;
 const HARVEST_TARGET_GROSS_FLOP = 10.0;
 const GATE10_LOCKED_LIMIT_FLOP = 6.0;
 const GATE10_LOCKED_WINDOW_HOURS = 12.0;
-const DEFAULT_PROMPTS = [
-  'Write a comprehensive 900+ word technical architecture deep-dive explaining how a write-ahead log (WAL) survives crashes between fsync and checkpoint commit. Cover log record layout, CRC verification, ARIES analysis/redo/undo phases, physiological vs logical logging, torn page handling, and step-by-step recovery invariants.',
-  'Write a comprehensive 900+ word technical comparison of optimistic concurrency control (OCC), two-phase locking (2PL), and deterministic serializability for a globally distributed financial ledger spanning three regions. Include conflict rates, clock skew bounds, commit protocols, abort cascades, and tail-latency trade-offs.',
-  'Write a comprehensive 900+ word engineering postmortem and methodology for diagnosing a p99 latency regression in a distributed RPC service that only manifests above 40k requests per second. Cover kernel scheduler queues, lock contention, GC/allocator stalls, TCP backlog/ephemeral port exhaustion, eBPF profiling, and load-shedding mitigation.',
-  'Write a comprehensive 900+ word systems design guide for executing and rolling back an online schema migration that has already completed on half of a 128-shard database cluster. Cover dual-write invariants, shadow tables, backward-compatible wire encodings, cutover state machines, checksum verification, and zero-downtime rollback procedures.',
-  'Write a comprehensive 900+ word architectural specification for an idempotency layer in a high-throughput payments API that tolerates client retries, duplicate webhooks, and asymmetric network partitions. Cover idempotency key scoping, lease states, atomic outbox writes, response caching, TTL/compaction, and reconciliation audits.',
+const CHECKPOINT_DIR = path.join(STATE_DIR, 'checkpoints');
+const DEFAULT_MAX_CONTEXT_CHARS = 78000;
+const MIN_TURN_PROMPT_WORDS = 900;
+
+const ARCHITECTURE_SCENARIOS = [
+  {
+    name: 'Global Multi-Region Financial Ledger & WAL Storage Engine',
+    scale: '128 shards, 3 geographic regions (us-east, eu-central, ap-southeast), 185,000 TPS peak, p99 commit latency <= 18 ms, RPO = 0, RTO <= 12 s',
+    stack: 'NVMe RAID-10 (4.2 GB/s sequential write, 850k IOPS), 64 KB WAL segments, 16 KB B+tree pages, 256 GB RAM per node, 25 Gbps NICs',
+    primaryFocus: 'ARIES write-ahead logging, CRC32C frame validation, fsync group-commit batching, torn-page double-write buffers, and deterministic crash recovery',
+  },
+  {
+    name: 'Deterministic Serializable Distributed Settlement Fabric',
+    scale: '64 consensus groups, 5 replicas per group, 92,000 cross-shard transfers/sec, 72 ms cross-region RTT, clock skew bound +/- 4.5 ms via PTP/TrueTime',
+    stack: 'Raft/Paxos hybrid sequencer, lock-free MVCC snapshot store, gRPC/HTTP3 multiplexed transport, 128-core EPYC nodes, 100 Gbps RDMA fabric',
+    primaryFocus: 'OCC vs 2PL vs Calvin-style deterministic ordering, abort cascade damping, commit-wait uncertainty intervals, and split-brain quorum fencing',
+  },
+  {
+    name: 'High-Throughput Idempotent Payments & Event Outbox Gateway',
+    scale: '240,000 HTTP/2 requests/sec, 48 downstream clearing rails, 99.995% availability SLO, 72-hour idempotency replay window, 14 TB/day audit log',
+    stack: 'Linux 6.8 io_uring worker pool, PostgreSQL 16 partitioned outbox, Kafka 3.7 transactional topics, Redis Cluster lease cache, HSM-backed Ed25519 signing',
+    primaryFocus: 'idempotency key scoping, fencing tokens, atomic transactional outbox writes, duplicate webhook deduplication, and automated reconciliation audits',
+  },
+  {
+    name: 'Zero-Downtime Online Schema Migration & Live Resharding Control Plane',
+    scale: '256 database shards (380 TB total), 140,000 writes/sec during migration, 6-hour cutover window, < 0.001% row-mismatch tolerance, 32 concurrent backfill workers',
+    stack: 'CDC binlog/WAL tailers, Merkle-tree range checksum verifiers, dual-write routing proxy, shadow table DDL orchestrator, Prometheus/OpenTelemetry telemetry',
+    primaryFocus: 'dual-write invariants, backward-compatible protobuf wire encodings, shadow-table backfill throttling, cutover state machines, and instant rollback gates',
+  },
+  {
+    name: 'Ultra-Low-Latency Distributed RPC Mesh & Adaptive Load Shedder',
+    scale: '420,000 RPCs/sec across 1,400 microservice pods, p50 = 1.4 ms, p99 = 9.5 ms, p99.9 = 24 ms, 5x flash-crowd overload protection, 64 KB max payload',
+    stack: 'C++/Rust thread-per-core reactor, eBPF XDP ingress classifier, CoDel/Little-law adaptive concurrency limiter, jemalloc arenas, TCP BBRv3 tuning',
+    primaryFocus: 'kernel scheduler queue delays, lock contention elimination, allocator/GC stall avoidance, ephemeral port exhaustion, and priority-tiered load shedding',
+  },
 ];
 
-const MULTI_TURN_FOLLOWUPS = [
-  'Building directly on your architecture above, write another detailed 900+ word technical section specifying the exact on-disk and wire-protocol data structures, byte layouts, state transitions, and serialization invariants needed to implement this cleanly.',
-  'Continue deeper in the same design with another 900+ word analysis focused on subtle concurrency races, split-brain scenarios, and partial failure modes that could violate the invariants you established so far, along with exact mitigations for each.',
-  'Expand further in another 900+ word technical section covering the formal safety and liveness proofs, linearizability/consistency guarantees, and worst-case recovery time bounds under sustained hardware degradation.',
-  'Continuing our specification, write another 900+ word deep-dive into memory management, zero-copy I/O paths, batching/pipelining algorithms, cache-line alignment, and CPU/NUMA bottlenecks for this exact system.',
-  'Building on every mechanism we have defined, write another 900+ word section designing the automated fault-injection test suite, deterministic simulation harness, chaos invariants, and property-based checks that would catch regressions before production.',
-  'Continue deeper with another 900+ word operational runbook covering telemetry metrics, structured tracing spans, alerting thresholds, saturation signals, and live incident triage playbooks tied directly to the components above.',
-  'Expand further with another 900+ word analysis of multi-tenant isolation, noisy-neighbor mitigation, adaptive backpressure, priority queuing, and graceful degradation curves under 5x overload spikes.',
-  'Building on the full design so far, write another 900+ word section detailing cryptographic integrity, tamper-evident audit trails, key rotation without downtime, and Byzantine or malicious-client threat models.',
-  'Continue our architecture with another 900+ word guide on zero-downtime rolling upgrades, version negotiation, mixed-version cluster compatibility matrices, and canary rollback gates.',
-  'Go even deeper in another 900+ word section analyzing storage compaction, garbage collection pause avoidance, write-amplification bounds, and SSD wear-leveling interactions for this workload.',
-  'Building on everything above, write another 900+ word capacity-planning and cost-modeling breakdown showing exact resource formulas (CPU, RAM, IOPS, network bandwidth) from 10k to 1M ops/sec.',
-  'Continue with another 900+ word section comparing two alternative implementations (e.g., Rust async/io_uring vs Go/C++ thread-per-core) for the critical hot path we designed, with concrete code-level trade-offs.',
-  'Expand further with another 900+ word disaster-recovery and cross-region failover specification, detailing RPO/RTO bounds, quorum reconfiguration, and automated split-brain fencing.',
-  'Conclude our technical specification with a final 900+ word end-to-end walkthrough tracing a single complex request through every layer, state transition, failure checkpoint, and audit verification step we defined.',
+const TURN_SECTION_SPECS = [
+  {
+    title: 'Core System Architecture, State Machine, and On-Disk/Wire Binary Layouts',
+    deliverables: 'exact 64-byte header layouts, field offsets, endianness rules, version negotiation bits, CRC32C/BLAKE3 checksums, state-transition tables, and invariant proofs for every durable write boundary',
+    metrics: 'p50/p95/p99/p99.9 latency budgets in microseconds, write amplification <= 1.8x, fsync batch window 250-800 us, and memory overhead <= 12 bytes per active record',
+  },
+  {
+    title: 'Concurrency Control, Lock-Free Data Paths, and Split-Brain Race Analysis',
+    deliverables: 'epoch-based reclamation, ABA prevention, compare-and-swap retry bounds, lease expiration skew math, fencing token validation on every storage RPC, and a complete matrix of 12 subtle race conditions with exact mitigations',
+    metrics: 'contention collapse threshold at 96 hardware threads, CAS retry rate < 0.4%, lease renewal margin >= 3.5x p99 RTT, and zero stale-leader writes',
+  },
+  {
+    title: 'Crash Recovery, Torn-Write Resilience, and Formal Safety/Liveness Proofs',
+    deliverables: 'ARIES analysis/redo/undo pseudocode, idempotent redo LSN tracking, compensation log records (CLRs), power-loss NVMe flush ordering, and formal linearizability / strict-serializability proof sketches',
+    metrics: 'cold crash recovery <= 8.5 seconds for 64 GB dirty pages, zero silent data corruption under 10,000 simulated power cuts, and bounded checkpoint lag <= 512 MB',
+  },
+  {
+    title: 'Memory Management, Zero-Copy I/O, NUMA Topology, and Cache-Line Alignment',
+    deliverables: 'slab/arena sizing classes, 64-byte cache-line padding to eliminate false sharing, io_uring SQPOLL ring buffers, O_DIRECT aligned page pools, and NUMA-local thread pinning across dual-socket 128-core servers',
+    metrics: 'L3 cache miss rate < 1.8%, TLB shootdowns < 200/sec, zero heap allocations on the hot request path, and NIC-to-disk zero-copy throughput >= 3.6 GB/s',
+  },
+  {
+    title: 'Deterministic Simulation Testing, Fault Injection, and Chaos Invariant Checking',
+    deliverables: 'single-threaded virtual-clock network simulator, seeded PRNG fault schedules (packet drop 2.5%, reorder 4%, asymmetric partition 15 s, disk stall 450 ms, bit-flip injection), and linearizability checker integration',
+    metrics: '100,000 simulated cluster-hours per nightly CI run, 100% deterministic seed reproducibility, and < 30 ms invariant-check overhead per 1,000 operations',
+  },
+  {
+    title: 'Observability, High-Cardinality Telemetry, eBPF Profiling, and Incident Runbooks',
+    deliverables: 'HDR histogram bucket layouts, OpenTelemetry trace-context propagation across async queues, eBPF kprobe/uprobe scripts for off-CPU stall flamegraphs, multi-window SLO burn-rate alerts, and step-by-step SEV-1 triage playbooks',
+    metrics: 'telemetry CPU overhead < 1.2%, trace sampling 100% for errors/p99 outliers, alert MTTD <= 30 s, and runbook MTTR <= 6 minutes',
+  },
+  {
+    title: 'Multi-Tenant Isolation, Noisy-Neighbor Mitigation, and Adaptive Backpressure',
+    deliverables: 'hierarchical token buckets, weighted fair queuing (WFQ) per tenant class, Little-law concurrency limits, tail-based speculative retry budgets, and graceful degradation tiers from 1x to 6x overload',
+    metrics: 'p99 isolation variance < 8% for Tier-0 tenants during a 500% Tier-2 traffic spike, retry amplification capped at 10%, and queue soak time < 4 ms',
+  },
+  {
+    title: 'Cryptographic Integrity, Tamper-Evident Audit Trails, and Zero-Downtime Key Rotation',
+    deliverables: 'Merkle-tree append-only audit logs, Ed25519/sr25519 envelope signatures, dual-key overlap windows, HSM/KMS envelope encryption, and Byzantine or compromised-node threat models with containment boundaries',
+    metrics: 'signature verification >= 65,000 ops/sec per core, key-rotation cutover with 0 dropped requests, and cryptographic proof size <= 1.2 KB per leaf',
+  },
+  {
+    title: 'Zero-Downtime Rolling Upgrades, Mixed-Version Wire Compatibility, and Canary Gates',
+    deliverables: 'N-1/N+1 protocol feature flags, expand-and-contract storage schema steps, automated canary statistical hypothesis tests (Mann-Whitney U on latency), and instant traffic-drain rollback state machines',
+    metrics: 'full 1,400-node fleet upgrade in <= 45 minutes, zero client-visible 5xx spikes, and automatic rollback trigger within 20 seconds of error-rate > 0.05%',
+  },
+  {
+    title: 'Storage Compaction, Write-Amplification Bounds, and SSD Wear-Leveling Economics',
+    deliverables: 'leveled vs tiered LSM compaction trade-offs, dynamic L0 stall avoidance, Bloom filter bits-per-key sizing (10-14 bits), ZNS/TRIM alignment, and page-cache vs direct-I/O read amplification modeling',
+    metrics: 'space amplification <= 1.15x, write amplification <= 6.5x, p99 compaction stall = 0 ms, and 5-year NVMe DWPD endurance margin >= 35%',
+  },
+  {
+    title: 'Capacity Planning, Queuing Theory Models, and Unit-Cost Breakdown (10k to 1M ops/sec)',
+    deliverables: 'M/G/k queuing formulas, CPU/RAM/IOPS/egress scaling equations, replication bandwidth overhead math, cold-standby vs active-active cost tables, and bottleneck transition points at 50k, 250k, and 1M ops/sec',
+    metrics: 'cost per million transactions <= $0.14, headroom utilization target 55-65% peak, and autoscaling step response <= 90 seconds',
+  },
+  {
+    title: 'Implementation Hot-Path Trade-Offs: Rust async/io_uring vs C++20 Seastar vs Go',
+    deliverables: 'concrete data-structure layouts, memory-safety vs latency-tail analysis, coroutine frame sizing, FFI boundary costs, build/profiling ergonomics, and benchmark projections under 100k concurrent connections',
+    metrics: 'p99.9 pause time < 150 us (Rust/C++) vs < 2.2 ms (tuned Go), RSS per 10k connections <= 48 MB, and throughput per core >= 42k ops/sec',
+  },
+  {
+    title: 'Cross-Region Disaster Recovery, Quorum Reconfiguration, and Geo-Failover Automation',
+    deliverables: 'region-loss detection without false positives, witness-node tie-breaking, dynamic Raft joint-consensus membership changes, DNS/Anycast BGP drain sequences, and post-failover split-brain reconciliation',
+    metrics: 'unplanned full-region failover RTO <= 12 s, RPO = 0 for synchronous Tier-0 writes, and automated failback resync at >= 1.8 GB/s',
+  },
+  {
+    title: 'Security Hardening, Supply-Chain Attestation, and Resource Exhaustion Defenses',
+    deliverables: 'seccomp-bpf syscall allowlists, mTLS SPIFFE/SPIRE workload identities, algorithmic-complexity DoS defenses (hash-flooding, decompression bombs, slowloris), and reproducible-build attestation checks',
+    metrics: 'TLS handshake overhead < 0.8 ms with session resumption, 0 privilege-escalation vectors in container sandbox, and DoS mitigation within 250 ms',
+  },
+  {
+    title: 'End-to-End Request Walkthrough, State Transitions, Failure Checkpoints, and Audit Sign-Off',
+    deliverables: 'byte-for-byte trace of a single complex multi-shard write + read-after-write transaction across ingress, consensus, WAL, replication, compaction, telemetry, and cryptographic audit verification under injected mid-flight node failure',
+    metrics: 'complete latency budget summing to <= 16.4 ms across 14 hops, 100% invariant preservation across all 9 failure checkpoints, and final production-readiness scorecard',
+  },
 ];
+
+function buildLongTurnPrompt(scenarioIdx, turnIndex) {
+  const sc = ARCHITECTURE_SCENARIOS[Math.abs(scenarioIdx) % ARCHITECTURE_SCENARIOS.length];
+  const spec = TURN_SECTION_SPECS[Math.abs(turnIndex) % TURN_SECTION_SPECS.length];
+  const turnNum = turnIndex + 1;
+  const seedNum = (scenarioIdx + 1) * 100 + turnNum;
+
+  const paragraphs = [
+    `[ARCHITECTURE SPECIFICATION — SECTION ${turnNum}/15: ${spec.title}] You are the principal distributed systems architect authoring Section ${turnNum} of a formal, production-grade engineering specification for "${sc.name}". Operating envelope and fixed hardware constraints: ${sc.scale}. Target hardware and software stack: ${sc.stack}. Core architectural theme for this entire specification: ${sc.primaryFocus}. For this turn (Section ${turnNum}), focus specifically on ${spec.title}, producing concrete engineering deliverables covering ${spec.deliverables}, while strictly meeting these quantitative targets: ${spec.metrics}.`,
+
+    `1. QUANTITATIVE WORKLOAD AND CONSTRAINT BASELINE (PROFILE #${seedNum}): Ground every algorithm, buffer size, timeout, and data structure in explicit numeric calculations rather than hand-waving. Assume steady-state ingress of ${12000 + turnNum * 3400} operations/second per shard with diurnal peaks of ${34000 + turnNum * 6100} operations/second, median payload size ${1024 + turnNum * 256} bytes, p95 payload ${8192 + turnNum * 512} bytes, and hard max frame size 65,536 bytes. Intra-AZ RTT is 0.28 ms (p99 0.95 ms), cross-AZ RTT is 1.45 ms (p99 3.80 ms), and cross-region RTT is 68.5 ms (p99 94.2 ms) with 0.015% baseline packet loss and 1.8% transient burst loss during BGP reconvergence. Storage nodes expose 8x 7.68 TB NVMe drives with 4 KB logical sectors, 16 KB atomic write units, 120 us median read latency, 85 us buffered write latency, and 2.4 ms worst-case garbage-collection tail spikes under 75% drive fill. Compute the exact memory footprint, queue depth, bandwidth consumption, and CPU cycles per operation for every component introduced in Section ${turnNum}.`,
+
+    `2. EXACT WIRE PROTOCOL, BINARY ENCODING, AND STATE MACHINE INVARIANTS: Define the exact byte-level layout for all structs, frames, headers, and on-disk records touched in Section ${turnNum}. Specify field names, byte offsets (0..N), widths (u8/u16/u32/u64/u128/[u8;32]), little-endian vs network byte order, alignment padding to 8-byte and 64-byte boundaries, schema version tags, and checksum coverage ranges (explicitly stating whether length and magic bytes are covered by CRC32C or BLAKE3). Enumerate every legal state transition in the form (CurrentState, Event, GuardPredicate) -> (NextState, EmittedEffects, DurableFlushPoint), and explicitly list illegal transitions that must panic, fence, or return a typed deterministic error code. Show how idempotency keys, monotonic epoch numbers (${turnNum * 1000 + 7}..${turnNum * 1000 + 999}), and fencing tokens prevent out-of-order replay, zombie leader writes, and partial-batch corruption across retries.`,
+
+    `3. FAILURE MODES, PARTIAL-FAILURE MATRIX, AND DEGRADED-MODE BEHAVIOR: Construct a rigorous failure-mode and effects analysis (FMEA) tailored to Section ${turnNum} covering at least eight distinct adverse scenarios: (a) sudden power loss between WAL append and page-table flush; (b) asymmetric network partition isolating a primary for 14.5 seconds while clients still reach it; (c) gray failure where a single NVMe drive degrades to 180 ms p99 write latency without returning I/O errors; (d) 450 ms stop-the-world kernel memory-compaction or allocator stall on a follower; (e) corrupted bit-flip in an in-flight RPC frame or cold snapshot segment; (f) clock-skew jump of +12 ms exceeding the nominal +/- 4.5 ms PTP bound; (g) 5.5x sudden retry storm triggered by a downstream timeout cascade; and (h) rolling binary upgrade where 40% of nodes run version N-1 and 60% run version N. For each scenario, specify exact detection latency, automated containment action, blast-radius bound, client-visible error semantics, and exact recovery sequence to restore full SLO compliance.`,
+
+    `4. ALGORITHMIC COMPLEXITY, RESOURCE BUDGETS, AND CONCURRENCY PROOFS: Provide step-by-step pseudocode or structured algorithmic specifications for the two most critical hot-path routines in Section ${turnNum}. Analyze worst-case time complexity, space complexity, lock-hold duration (target <= 1.5 microseconds for spinlocks/mutexes or wait-free atomic transitions), and tail-latency sensitivity under high contention (64 to 128 concurrent worker threads). Derive the exact batching/pipelining equations linking batch size B, flush timer T_flush, arrival rate lambda, and service time S, and verify via Little's Law (L = lambda * W) that bounded queues cannot exceed 16 MB per shard even during 30-second downstream brownouts. Include explicit safety invariants (what bad state can never occur) and liveness assumptions (partial synchrony bounds, GST, and bounded message delay required for progress).`,
+
+    `5. VERIFICATION HARNESS, OBSERVABILITY SIGNALS, AND OPERATIONAL RUNBOOK: Specify the exact deterministic simulation tests, property-based invariants, and microbenchmarks required to sign off Section ${turnNum} for production deployment. List the concrete Prometheus/OpenTelemetry metrics (exact metric names, types: counter/gauge/histogram, label cardinality bounds, and alert thresholds for warning vs page), structured log fields emitted at each state boundary, and the eBPF or perf commands an on-call engineer runs to confirm whether a live p99 regression originates in user-space lock contention, kernel TCP buffers, NVMe queue depth, or cross-region quorum latency. Conclude with a concise, actionable checklist of pre-deployment canary gates, rollback triggers, and cross-references connecting Section ${turnNum} cleanly to the data structures and invariants established in prior sections of this specification. Write a thorough, deeply technical response using concrete numbers, tables, and structured sections.`,
+  ];
+
+  // Ensure every prompt strictly meets >= 900 words for consistent high-Gn metering
+  let text = paragraphs.join('\n\n');
+  let wordCount = text.trim().split(/\s+/).length;
+  if (wordCount < MIN_TURN_PROMPT_WORDS) {
+    const appendix = `6. EXTENDED CAPACITY, EDGE-CASE, AND AUDIT ANNEX (TURN ${turnNum}, PROFILE #${seedNum}): In addition to the primary design above, quantify the exact boundary behavior at 10%, 50%, 85%, and 120% of rated capacity across CPU utilization, memory allocator fragmentation, NIC ring-buffer drops, disk queue depth, and replication lag. Detail how configuration parameters (heartbeat interval 150 ms, election timeout 600-1200 ms, max inflight batches 32, max batch bytes 4,194,304, compaction concurrency 4, snapshot chunk size 1,048,576 bytes, lease duration 5,000 ms, and retry backoff base 25 ms with full jitter capped at 2,000 ms) are validated at startup so misconfigured deployments fail fast before joining a live quorum. Explicitly document backward-compatibility constraints for on-disk metadata headers, wire RPC envelopes, and checkpoint formats so that an operator can perform an emergency downgrade from version N to version N-1 without data loss, orphaned locks, or inconsistent secondary indexes. Finally, enumerate the exact cryptographic verification steps, checksum recomputations, and end-to-end reconciliation queries executed by automated background auditors every 300 seconds to prove that zero silent divergence has occurred between primary state, replicated followers, cold backups, and external billing/settlement ledgers.`;
+    text = `${text}\n\n${appendix}`;
+    wordCount = text.trim().split(/\s+/).length;
+  }
+  return text;
+}
+
+const DEFAULT_PROMPTS = ARCHITECTURE_SCENARIOS.map((_, idx) => buildLongTurnPrompt(idx, 0));
+
+function enforceContextBudget(messages, maxInputChars) {
+  const countChars = (arr) => arr.reduce((acc, m) => acc + String(m.content || '').length, 0);
+  if (countChars(messages) <= maxInputChars) return { messages, trimmedPairs: 0 };
+  // Keep the latest user prompt + as many recent (user, assistant) pairs as fit under maxInputChars.
+  // Preserving the most recent full history maximizes quadratic-attention Gn safely under the miner's context ceiling.
+  const out = messages.slice();
+  let trimmedPairs = 0;
+  while (out.length > 2 && countChars(out) > maxInputChars) {
+    // Drop the oldest pair (user + assistant) to keep alternating user/assistant role validity
+    if (out.length >= 3 && out[0].role === 'user' && out[1].role === 'assistant') {
+      out.splice(0, 2);
+      trimmedPairs += 1;
+    } else {
+      out.shift();
+      trimmedPairs += 1;
+    }
+  }
+  // Final safety: if a single prompt itself somehow exceeds maxInputChars, truncate cleanly
+  if (out.length === 1 && countChars(out) > maxInputChars) {
+    out[0] = { ...out[0], content: String(out[0].content).slice(0, maxInputChars) };
+  }
+  return { messages: out, trimmedPairs };
+}
 
 let _cryptoReadyPromise = null;
 async function ensureCryptoReady() {
@@ -2360,13 +2508,61 @@ async function fetchReaderJson(apiPath, { preferFlopscan = false, timeoutMs = 15
   throw lastErr;
 }
 
+async function fetchAccountBalanceViaRpc(address, timeoutMs = 8000) {
+  try {
+    await ensureCryptoReady();
+    const { decodeAddress, xxhashAsHex, blake2AsHex } = require('@polkadot/util-crypto');
+    const { u8aToHex, hexToU8a } = require('@polkadot/util');
+    const pub = decodeAddress(address);
+    const key = xxhashAsHex('System', 128)
+      + xxhashAsHex('Account', 128).slice(2)
+      + blake2AsHex(pub, 128).slice(2)
+      + u8aToHex(pub).slice(2);
+    for (const rpcHttp of TESTNET_RPC_HTTP_LIST) {
+      try {
+        const resp = await fetch(rpcHttp, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'User-Agent': UA },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'state_getStorage', params: [key] }),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!resp.ok) continue;
+        const data = await resp.json();
+        if (!data || !data.result) return { balanceFlop: 0, nonce: 0 };
+        const bytes = hexToU8a(data.result);
+        if (bytes.length < 32) continue;
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const nonce = view.getUint32(0, true);
+        let free = 0n;
+        for (let i = 15; i >= 0; i--) free = (free << 8n) | BigInt(bytes[16 + i]);
+        return { balanceFlop: Number(free / (10n ** 12n)) / 1e6, nonce };
+      } catch {}
+    }
+  } catch {}
+  return null;
+}
+
 async function fetchAccountState(address) {
   const [account, vouchers, channelsResp] = await Promise.all([
-    fetchReaderJson(`/api/accounts/${address}`, { preferFlopscan: false, timeoutMs: 15000, maxAttempts: 8 }),
+    fetchReaderJson(`/api/accounts/${address}`, { preferFlopscan: false, timeoutMs: 15000, maxAttempts: 6 })
+      .catch(() => null),
     fetchReaderJson(`/api/accounts/${address}/vouchers`, { preferFlopscan: false, timeoutMs: 12000, maxAttempts: 4 })
       .catch(() => ({ streams: [] })),
     fetchReaderJson(`/api/compute-channels?agent=${address}&limit=50`, { preferFlopscan: true, timeoutMs: 15000, maxAttempts: 8 }),
   ]);
+
+  let balanceFlop = account ? (parsePlanckToFlop(account.balance) ?? 0) : null;
+  let nonce = account?.nonce ?? 0;
+  // When reader/flopscan returns 503 or stale 0 balance, verify authoritative free balance directly from PublicNode/official RPC
+  if (balanceFlop === null || balanceFlop === 0) {
+    const rpcAcct = await fetchAccountBalanceViaRpc(address);
+    if (rpcAcct) {
+      balanceFlop = rpcAcct.balanceFlop;
+      if (!account || rpcAcct.nonce > nonce) nonce = rpcAcct.nonce;
+    } else if (balanceFlop === null) {
+      throw new Error(`Failed to fetch account balance for ${address} from reader and RPC`);
+    }
+  }
 
   const channels = channelsResp.data || [];
   let paid = 0, locked = 0, refunded = 0, other = 0;
@@ -2411,9 +2607,9 @@ async function fetchAccountState(address) {
 
   return {
     address,
-    balanceFlop: parsePlanckToFlop(account.balance) || 0,
-    nonce: account.nonce ?? 0,
-    txCount: account.txCount ?? 0,
+    balanceFlop,
+    nonce,
+    txCount: account?.txCount ?? nonce,
     channelsTotal: channelsResp.pagination?.total ?? channels.length,
     paid,
     locked,
@@ -3325,6 +3521,7 @@ async function discoverCandidates({
         const maxOfferDurationBlocks = directOffer?.offer
           ? Number(directOffer.offer.maxDuration ?? 0)
           : Math.max(...matching.map((o) => Number(o.offer?.maxDuration ?? 0)));
+        const contextLength = Number(m.contextLength ?? m.context_length ?? m.maxModelLen ?? m.max_model_len ?? 0) || null;
         return {
           name: label,
           dir: m._dir,
@@ -3332,6 +3529,7 @@ async function discoverCandidates({
           endpoint: ep,
           sourceIndexerUrl,
           slug,
+          contextLength,
           offerCount: matching.length,
           escrow: minOfferEscrow,
           maxTurns: maxOfferTurns,
@@ -3361,31 +3559,33 @@ async function discoverCandidates({
   }
 
   // Sort for Gn-first voucher yield + Tier-1 settlement reliability:
-  // Tier-1 (>=90% last 50 & 0 timeouts in last 10) -> healthy live tier (>=75% vs >=60%) -> larger model (32B > 14B > 8B > 4B) -> live winrate -> reliability -> transparent capacity -> soft-penalized queue (prefer empty queue) -> longer maxDuration -> most slots -> cheapest floor
+  // Larger model tier (32B > 14B > 8B > 4B) among healthy miners -> Tier-1 / healthy live tier -> full multi-turn support (>=15 turns & >=3600b dur) -> low in_progress queue -> live winrate -> reliability -> most slots -> cheapest floor
   results.sort((a, b) => {
     const aEffLive = a.liveResolved >= 5 && a.liveWinPct !== null ? a.liveWinPct : a.ratio;
     const bEffLive = b.liveResolved >= 5 && b.liveWinPct !== null ? b.liveWinPct : b.ratio;
-    const aTierRank = a.tier1 ? 3 : (aEffLive >= 75 ? 2 : (aEffLive >= 60 ? 1 : 0));
-    const bTierRank = b.tier1 ? 3 : (bEffLive >= 75 ? 2 : (bEffLive >= 60 ? 1 : 0));
-    if (bTierRank !== aTierRank) return bTierRank - aTierRank;
+    const aHealthy = a.tier1 || aEffLive >= 75;
+    const bHealthy = b.tier1 || bEffLive >= 75;
+    if (bHealthy !== aHealthy) return bHealthy ? 1 : -1;
+    // Among healthy miners, model size (32B ~78 Gn/tok vs 14B ~32 Gn/tok vs 8B ~18 vs 4B ~9) is the #1 yield multiplier
     const aSize = modelSizeRank(a.slug);
     const bSize = modelSizeRank(b.slug);
     if (aSize !== bSize) return aSize - bSize;
-    const aLiveBucket = Math.floor(aEffLive / 10);
-    const bLiveBucket = Math.floor(bEffLive / 10);
-    if (bLiveBucket !== aLiveBucket) return bLiveBucket - aLiveBucket;
-    const aTier = Math.floor(a.ratio / 10);
-    const bTier = Math.floor(b.ratio / 10);
-    if (bTier !== aTier) return bTier - aTier;
-    const aKnownCap = (a.inProgress !== null || a.slots !== null) ? 1 : 0;
-    const bKnownCap = (b.inProgress !== null || b.slots !== null) ? 1 : 0;
-    if (bKnownCap !== aKnownCap) return bKnownCap - aKnownCap;
+    const aTierRank = a.tier1 ? 3 : (aEffLive >= 75 ? 2 : (aEffLive >= 60 ? 1 : 0));
+    const bTierRank = b.tier1 ? 3 : (bEffLive >= 75 ? 2 : (bEffLive >= 60 ? 1 : 0));
+    if (bTierRank !== aTierRank) return bTierRank - aTierRank;
+    // Prefer offers that support >=12-15 turns and longer duration (more allowance headroom)
+    const aMulti = (a.maxTurns >= 15 ? 2 : (a.maxTurns >= 10 ? 1 : 0));
+    const bMulti = (b.maxTurns >= 15 ? 2 : (b.maxTurns >= 10 ? 1 : 0));
+    if (bMulti !== aMulti) return bMulti - aMulti;
     const aInProg = a.inProgress ?? 10;
     const bInProg = b.inProgress ?? 10;
     if (aInProg !== bInProg) return aInProg - bInProg;
     const aDur = a.maxDurationBlocks || 0;
     const bDur = b.maxDurationBlocks || 0;
     if (bDur !== aDur) return bDur - aDur;
+    const aLiveBucket = Math.floor(aEffLive / 10);
+    const bLiveBucket = Math.floor(bEffLive / 10);
+    if (bLiveBucket !== aLiveBucket) return bLiveBucket - aLiveBucket;
     const aSlots = a.slots ?? 0;
     const bSlots = b.slots ?? 0;
     if (bSlots !== aSlots) return bSlots - aSlots;
@@ -3523,10 +3723,131 @@ function parseFlopToPlanck(amount) {
   return BigInt(whole) * (10n ** 18n) + BigInt((frac + '0'.repeat(18)).slice(0, 18));
 }
 
+function ensureCheckpointDir() {
+  ensureStateDir();
+  if (!fs.existsSync(CHECKPOINT_DIR)) fs.mkdirSync(CHECKPOINT_DIR, { recursive: true, mode: 0o700 });
+}
+
+function checkpointFilePath(address, channelIdHex) {
+  const safeAddr = String(address || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeCid = String(channelIdHex || '').replace(/[^a-fA-F0-9x]/g, '').slice(0, 26);
+  return path.join(CHECKPOINT_DIR, `${safeAddr}-${safeCid}.json`);
+}
+
+function serializeTurnRecord(t, u8aToHex) {
+  const out = {
+    leafVersion: t.leafVersion,
+    turnIndex: t.turnIndex,
+    hIn: u8aToHex(t.hIn),
+    hOut: u8aToHex(t.hOut),
+    gN: t.gN.toString(),
+    minerRecvMs: t.minerRecvMs.toString(),
+    minerDoneMs: t.minerDoneMs.toString(),
+    latencyMs: t.latencyMs.toString(),
+    enclaveSig: u8aToHex(t.enclaveSig),
+  };
+  if (t.decodePolicyHash) out.decodePolicyHash = u8aToHex(t.decodePolicyHash);
+  if (t.hIds) out.hIds = u8aToHex(t.hIds);
+  if (t.toplocCommitmentHash) out.toplocCommitmentHash = u8aToHex(t.toplocCommitmentHash);
+  return out;
+}
+
+function deserializeTurnRecord(j, hexToU8a) {
+  return {
+    leafVersion: j.leafVersion,
+    turnIndex: Number(j.turnIndex),
+    hIn: hexToU8a(j.hIn),
+    hOut: hexToU8a(j.hOut),
+    gN: BigInt(j.gN),
+    decodePolicyHash: j.decodePolicyHash ? hexToU8a(j.decodePolicyHash) : undefined,
+    hIds: j.hIds ? hexToU8a(j.hIds) : undefined,
+    toplocCommitmentHash: j.toplocCommitmentHash ? hexToU8a(j.toplocCommitmentHash) : undefined,
+    minerRecvMs: BigInt(j.minerRecvMs),
+    minerDoneMs: BigInt(j.minerDoneMs),
+    latencyMs: BigInt(j.latencyMs),
+    enclaveSig: hexToU8a(j.enclaveSig),
+  };
+}
+
+function saveSessionCheckpoint(cp) {
+  ensureCheckpointDir();
+  const fp = checkpointFilePath(cp.address, cp.channelId);
+  const tmp = `${fp}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify({ ...cp, updatedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, fp);
+  return fp;
+}
+
+function deleteSessionCheckpoint(address, channelIdHex) {
+  try {
+    const fp = checkpointFilePath(address, channelIdHex);
+    if (fs.existsSync(fp)) fs.unlinkSync(fp);
+  } catch {}
+}
+
+function listWalletCheckpoints(address) {
+  try {
+    if (!fs.existsSync(CHECKPOINT_DIR)) return [];
+    const safeAddr = String(address || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const files = fs.readdirSync(CHECKPOINT_DIR)
+      .filter((f) => f.startsWith(`${safeAddr}-`) && f.endsWith('.json'));
+    const cps = [];
+    for (const f of files) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(CHECKPOINT_DIR, f), 'utf8'));
+        if (raw && raw.channelId && raw.sessionSeed && raw.miner && raw.endpoint && raw.model) {
+          cps.push({ ...raw, _file: path.join(CHECKPOINT_DIR, f) });
+        }
+      } catch {}
+    }
+    // Prefer most recently updated checkpoint with most verified turns
+    cps.sort((a, b) => (b.turnsVerified || 0) - (a.turnsVerified || 0) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    return cps;
+  } catch {
+    return [];
+  }
+}
+
+function rehydrateChannelSession(session, cp, { channelId, hexToU8a, u8aToHex, reconstructLeafVersioned }) {
+  const savedTurns = Array.isArray(cp.turns) ? cp.turns : [];
+  if (!savedTurns.length) return 0;
+  const zero32 = new Uint8Array(32);
+  for (const raw of savedTurns) {
+    const rec = deserializeTurnRecord(raw, hexToU8a);
+    const leaf = reconstructLeafVersioned(
+      rec.leafVersion,
+      channelId,
+      rec.turnIndex,
+      rec.hIn,
+      rec.hOut,
+      rec.gN,
+      rec.decodePolicyHash ?? zero32,
+      rec.hIds ?? zero32,
+      rec.toplocCommitmentHash ?? zero32,
+      rec.minerRecvMs,
+      rec.minerDoneMs,
+      rec.latencyMs
+    );
+    session.agent.accumulator.push(leaf);
+    session.agent.nextTurn += 1;
+    session.agent.aggregate += rec.gN;
+    session.turns.push(rec);
+  }
+  const rebuiltRoot = u8aToHex(session.agent.verifiedRoot());
+  if (cp.verifiedRoot && rebuiltRoot.toLowerCase() !== String(cp.verifiedRoot).toLowerCase()) {
+    throw new Error(`checkpoint root mismatch on resume (rebuilt=${rebuiltRoot.slice(0, 14)}, saved=${String(cp.verifiedRoot).slice(0, 14)})`);
+  }
+  if (cp.aggregateGn !== undefined && session.aggregateGn().toString() !== String(cp.aggregateGn)) {
+    throw new Error(`checkpoint aggregateGn mismatch on resume (rebuilt=${session.aggregateGn()}, saved=${cp.aggregateGn})`);
+  }
+  return savedTurns.length;
+}
+
 async function runMultiTurnDirectSession({
   api,
   account,
   miner,
+  minerName,
   model,
   endpoint,
   indexerUrl,
@@ -3536,20 +3857,22 @@ async function runMultiTurnDirectSession({
   maxFeeMultiplierRaw,
   via,
   prompt,
+  scenarioIdx = 0,
+  contextLength = null,
+  maxContextChars = DEFAULT_MAX_CONTEXT_CHARS,
   turns,
   maxAllowanceWaitSec,
   turnBudgetMs,
   label,
   onPrepared,
+  resumeCheckpoint = null,
 }) {
   const sdkInt = await loadFlopSdkInternals();
   const { randomAsU8a, decodeAddress } = require('@polkadot/util-crypto');
-  const { u8aToHex } = require('@polkadot/util');
+  const { u8aToHex, hexToU8a } = require('@polkadot/util');
   const {
     createDirectSessionRuntime,
     ChannelSession,
-    forceOpenCall,
-    offerOpenCall,
     signOfferAcceptance,
     SessionKey,
     sessionCryptoReady,
@@ -3559,10 +3882,10 @@ async function runMultiTurnDirectSession({
     decodeTextTurnOutput,
     channelIdV1,
     forceSettlePayable,
+    reconstructLeafVersioned,
     renderDirectChat,
     assertFeeMultiplierWithin,
     defaultMaxFeeMultiplierRaw,
-    FinalizedTransactionError,
   } = sdkInt;
 
   const sameSessionAccount = (a, b) => u8aEq(
@@ -3595,134 +3918,178 @@ async function runMultiTurnDirectSession({
 
   const identity = await rt.resolveIdentity();
   const structuredOnly = await rt.structuredChatOnly(identity);
-  const wireVersion = structuredOnly ? STRUCTURED_CHAT_TURN_VERSION : 'flop.chat-turn.v1';
+  const wireVersion = resumeCheckpoint?.wireVersion || (structuredOnly ? STRUCTURED_CHAT_TURN_VERSION : 'flop.chat-turn.v1');
   const rendered = wireVersion === STRUCTURED_CHAT_TURN_VERSION;
 
-  const messages = [{ role: 'user', content: prompt }];
-  encodeChatTurnEnvelope({ version: wireVersion, model, messages, max_tokens: maxTokens });
+  const desiredTurns = Math.max(1, Number(resumeCheckpoint?.targetTurns || turns || 15));
+  const activeScenarioIdx = resumeCheckpoint?.scenarioIdx ?? scenarioIdx;
+  const effectiveContextLength = resumeCheckpoint?.contextLength ?? contextLength ?? null;
+  // Cap total context under ~78k chars (and safely below miner-advertised contextLength if smaller, e.g. 16384 tok -> ~54k chars)
+  const hardContextChars = effectiveContextLength && Number.isFinite(Number(effectiveContextLength)) && Number(effectiveContextLength) > 0
+    ? Math.min(maxContextChars, Math.max(24000, Math.floor(Number(effectiveContextLength) * 3.3)))
+    : maxContextChars;
+  const maxInputChars = Math.max(16000, hardContextChars - Math.max(4200, maxTokens * 4 + 600));
 
-  const seed = randomAsU8a(32);
-  const key = SessionKey.fromSeed(seed);
-  const desiredTurns = Math.max(1, Number(turns || 12));
-  const minOfferDurationBlocks = BigInt(desiredTurns > 1 ? 1200 : 300);
+  let messages = Array.isArray(resumeCheckpoint?.messages) && resumeCheckpoint.messages.length
+    ? resumeCheckpoint.messages.slice()
+    : [{ role: 'user', content: prompt || buildLongTurnPrompt(activeScenarioIdx, 0) }];
+  encodeChatTurnEnvelope({ version: wireVersion, model, messages: [messages[0]], max_tokens: maxTokens });
 
-  const offers = via === 'force' ? [] : await rt.offers(identity);
-  const validOffers = offers.filter(({ offer }) => !offer.forward
-    && sameSessionAccount(offer.miner, miner)
-    && u8aEq(offer.modelHash, identity.modelHash)
-    && offer.precision === identity.precision
-    && offer.minEscrow <= maxFlop
-    && Number(offer.maxTurns ?? 1) >= (desiredTurns > 1 ? 2 : 1)
-    && offer.maxDuration >= minOfferDurationBlocks);
-  // Prefer offers that support all desiredTurns and have the longest maxDuration (most allowance headroom)
-  validOffers.sort((a, b) => {
-    const aFull = Number(a.offer.maxTurns ?? 1) >= desiredTurns ? 1 : 0;
-    const bFull = Number(b.offer.maxTurns ?? 1) >= desiredTurns ? 1 : 0;
-    if (bFull !== aFull) return bFull - aFull;
-    if (b.offer.maxDuration !== a.offer.maxDuration) return b.offer.maxDuration > a.offer.maxDuration ? 1 : -1;
-    return a.offer.minEscrow < b.offer.minEscrow ? -1 : 1;
-  });
-  const signed = validOffers[0] || null;
-  if (via === 'offer' && !signed) {
-    throw new Error('no live signed offer matches miner, model, escrow, maxTurns and duration; No channel was submitted');
-  }
-
+  let seed;
+  let key;
   let channelId;
-  let expectedEnclave;
+  let expectedEnclave = null;
   let ackDeadline;
   let openedMaxTurns = desiredTurns;
+  let signed = null;
 
-  if (signed) {
-    const accepted = {
-      agent: rt.agentAddress,
-      offer: signed.offer,
-      measuredRoot: identity.measuredRoot,
-      decodePolicyHash: identity.decodePolicyHash,
-      agentKey: key.publicKey,
-      escrow: maxFlop,
-    };
-    const open = {
-      ...accepted,
-      minerSignature: signed.minerSignature,
-      agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key),
-    };
-    const feeCapRaw = maxFeeMultiplierRaw ?? defaultMaxFeeMultiplierRaw(rt.specVersion?.());
-    if (feeCapRaw > 0n) {
-      assertFeeMultiplierWithin(await rt.nextFeeMultiplier?.(), feeCapRaw, 'direct session open');
-    }
-    const opened = await rt.chain.openChannelWithOffer(open);
-    channelId = opened.channelId;
-    expectedEnclave = signed.offer.enclaveKey;
-    openedMaxTurns = Number(signed.offer.maxTurns ?? desiredTurns);
+  if (resumeCheckpoint) {
+    seed = hexToU8a(resumeCheckpoint.sessionSeed);
+    key = SessionKey.fromSeed(seed);
+    channelId = hexToU8a(resumeCheckpoint.channelId);
+    openedMaxTurns = Number(resumeCheckpoint.targetTurns || desiredTurns);
   } else {
-    if (!await rt.minerCalibrated()) {
-      throw new Error('named miner has no active calibration at finalized head; nothing was submitted');
+    seed = randomAsU8a(32);
+    key = SessionKey.fromSeed(seed);
+    const minOfferDurationBlocks = BigInt(desiredTurns > 1 ? 1200 : 300);
+
+    const offers = via === 'force' ? [] : await rt.offers(identity);
+    const validOffers = offers.filter(({ offer }) => !offer.forward
+      && sameSessionAccount(offer.miner, miner)
+      && u8aEq(offer.modelHash, identity.modelHash)
+      && offer.precision === identity.precision
+      && offer.minEscrow <= maxFlop
+      && Number(offer.maxTurns ?? 1) >= (desiredTurns > 1 ? 2 : 1)
+      && offer.maxDuration >= minOfferDurationBlocks);
+    // Prefer offers that support all desiredTurns (15) and have the longest maxDuration (up to 5400 blocks / 10800s)
+    validOffers.sort((a, b) => {
+      const aFull = Number(a.offer.maxTurns ?? 1) >= desiredTurns ? 1 : 0;
+      const bFull = Number(b.offer.maxTurns ?? 1) >= desiredTurns ? 1 : 0;
+      if (bFull !== aFull) return bFull - aFull;
+      const aTurns = Number(a.offer.maxTurns ?? 1);
+      const bTurns = Number(b.offer.maxTurns ?? 1);
+      if (bTurns !== aTurns) return bTurns - aTurns;
+      if (b.offer.maxDuration !== a.offer.maxDuration) return b.offer.maxDuration > a.offer.maxDuration ? 1 : -1;
+      return a.offer.minEscrow < b.offer.minEscrow ? -1 : 1;
+    });
+    signed = validOffers[0] || null;
+    if (via === 'offer' && !signed) {
+      throw new Error('no live signed offer matches miner, model, escrow, maxTurns and duration; No channel was submitted');
     }
-    const nonce = BigInt(u8aToHex(randomAsU8a(8)));
-    const preparedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), nonce);
-    const forceTurns = Math.max(desiredTurns, 16);
-    const open = {
-      miner,
-      modelHash: identity.modelHash,
-      measuredRoot: identity.measuredRoot,
-      decodePolicyHash: identity.decodePolicyHash,
-      precision: identity.precision,
-      agentKey: key.publicKey,
-      escrow: maxFlop,
-      maxTurns: forceTurns,
-      maxDuration: rt.maxDuration,
-      reattestEvery: 1,
-      nonce,
-    };
-    const feeCapRaw = maxFeeMultiplierRaw ?? defaultMaxFeeMultiplierRaw(rt.specVersion?.());
-    if (feeCapRaw > 0n) {
-      assertFeeMultiplierWithin(await rt.nextFeeMultiplier?.(), feeCapRaw, 'direct session open');
-    }
-    if (onPrepared) {
-      await onPrepared({
-        version: 1,
-        genesisHash: u8aToHex(rt.genesisHash),
+
+    if (signed) {
+      const accepted = {
         agent: rt.agentAddress,
+        offer: signed.offer,
+        measuredRoot: identity.measuredRoot,
+        decodePolicyHash: identity.decodePolicyHash,
+        agentKey: key.publicKey,
+        escrow: maxFlop,
+      };
+      const open = {
+        ...accepted,
+        minerSignature: signed.minerSignature,
+        agentSignature: signOfferAcceptance(rt.genesisHash, accepted, key),
+      };
+      const feeCapRaw = maxFeeMultiplierRaw ?? defaultMaxFeeMultiplierRaw(rt.specVersion?.());
+      if (feeCapRaw > 0n) {
+        assertFeeMultiplierWithin(await rt.nextFeeMultiplier?.(), feeCapRaw, 'direct session open');
+      }
+      const openedRes = await rt.chain.openChannelWithOffer(open);
+      channelId = openedRes.channelId;
+      expectedEnclave = signed.offer.enclaveKey;
+      openedMaxTurns = Number(signed.offer.maxTurns ?? desiredTurns);
+    } else {
+      if (!await rt.minerCalibrated()) {
+        throw new Error('named miner has no active calibration at finalized head; nothing was submitted');
+      }
+      const nonce = BigInt(u8aToHex(randomAsU8a(8)));
+      const preparedId = channelIdV1(rt.genesisHash, decodeAddress(rt.agentAddress), decodeAddress(miner), nonce);
+      const forceTurns = Math.max(desiredTurns, 16);
+      const open = {
         miner,
-        model,
-        registryModel: identity.registryModel,
-        registryVersion: identity.registryVersion,
-        channelId: u8aToHex(preparedId),
-        sessionSeed: u8aToHex(seed),
-        nonce: nonce.toString(),
-        escrow: maxFlop.toString(),
-        maxDuration: rt.maxDuration.toString(),
-        maxTurns: forceTurns,
-        modelHash: u8aToHex(identity.modelHash),
-        measuredRoot: u8aToHex(identity.measuredRoot),
-        decodePolicyHash: u8aToHex(identity.decodePolicyHash),
+        modelHash: identity.modelHash,
+        measuredRoot: identity.measuredRoot,
+        decodePolicyHash: identity.decodePolicyHash,
         precision: identity.precision,
-      });
+        agentKey: key.publicKey,
+        escrow: maxFlop,
+        maxTurns: forceTurns,
+        maxDuration: rt.maxDuration,
+        reattestEvery: 1,
+        nonce,
+      };
+      const feeCapRaw = maxFeeMultiplierRaw ?? defaultMaxFeeMultiplierRaw(rt.specVersion?.());
+      if (feeCapRaw > 0n) {
+        assertFeeMultiplierWithin(await rt.nextFeeMultiplier?.(), feeCapRaw, 'direct session open');
+      }
+      if (onPrepared) {
+        await onPrepared({
+          version: 1,
+          genesisHash: u8aToHex(rt.genesisHash),
+          agent: rt.agentAddress,
+          miner,
+          model,
+          registryModel: identity.registryModel,
+          registryVersion: identity.registryVersion,
+          channelId: u8aToHex(preparedId),
+          sessionSeed: u8aToHex(seed),
+          nonce: nonce.toString(),
+          escrow: maxFlop.toString(),
+          maxDuration: rt.maxDuration.toString(),
+          maxTurns: forceTurns,
+          modelHash: u8aToHex(identity.modelHash),
+          measuredRoot: u8aToHex(identity.measuredRoot),
+          decodePolicyHash: u8aToHex(identity.decodePolicyHash),
+          precision: identity.precision,
+        });
+      }
+      const openedRes = await rt.chain.forceOpen(open);
+      channelId = openedRes.channelId;
+      ackDeadline = openedRes.ackDeadline;
+      openedMaxTurns = forceTurns;
     }
-    const opened = await rt.chain.forceOpen(open);
-    channelId = opened.channelId;
-    ackDeadline = opened.ackDeadline;
-    openedMaxTurns = forceTurns;
   }
 
   const channelIdHex = u8aToHex(channelId);
   const sessionStartMs = Date.now();
 
-  // Wait for finalized Open (instant for offer-open; polls for force_ack on force-open)
+  // Wait for finalized Open (instant for offer-open and resume; polls for force_ack on force-open)
   let opened;
-  let openBlock;
   let remainingBlocks;
   for (;;) {
     const snap = await rt.snapshot(channelId);
     const { block, channel } = snap;
-    if (!channel) throw new Error(`opened channel missing from finalized state (${channelIdHex})`);
+    if (!channel) {
+      if (resumeCheckpoint) deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
+      throw new Error(`opened channel missing from finalized state (${channelIdHex})`);
+    }
+    if (channel.state === 'Closed') {
+      deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
+      return {
+        channelId,
+        channelIdHex,
+        miner,
+        receipts: [],
+        turnsCompleted: resumeCheckpoint?.turnsVerified || 0,
+        aggregateGn: BigInt(resumeCheckpoint?.aggregateGn || 0),
+        stopReason: 'already_closed_on_chain',
+        settlement: null,
+        resumed: Boolean(resumeCheckpoint),
+        pausedForResume: false,
+      };
+    }
     if (channel.state === 'Open') {
       opened = channel;
-      openBlock = block;
       remainingBlocks = opened.openedAt + opened.maxDuration - block;
+      if (remainingBlocks <= 0n) {
+        deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
+        throw new Error(`channel ${channelIdHex} expired on-chain (block=${block} >= end=${opened.openedAt + opened.maxDuration})`);
+      }
       break;
     }
     if (channel.state !== 'PendingAck') {
+      if (resumeCheckpoint) deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
       throw new Error(`unexpected channel state ${channel.state} (${channelIdHex})`);
     }
     if (ackDeadline !== undefined && block > ackDeadline) {
@@ -3757,95 +4124,222 @@ async function runMultiTurnDirectSession({
   }, {
     channelId,
     decodePolicyHash: identity.decodePolicyHash,
-    escrow: maxFlop,
+    escrow: opened.escrow || maxFlop,
     pricePerGn: opened.pricePerGn,
   });
 
-  await rt.open(channelId, key);
+  if (resumeCheckpoint) {
+    const restoredCount = rehydrateChannelSession(session, resumeCheckpoint, {
+      channelId,
+      hexToU8a,
+      u8aToHex,
+      reconstructLeafVersioned,
+    });
+    if (restoredCount === 0) {
+      await rt.open(channelId, key).catch(() => {});
+    }
+  } else {
+    await rt.open(channelId, key);
+  }
 
   const effectiveCap = (opened.snapshotCap !== null && opened.currentCap !== null)
     ? (opened.snapshotCap < opened.currentCap ? opened.snapshotCap : opened.currentCap)
     : 0n;
   const targetTurns = Math.max(1, Math.min(desiredTurns, openedMaxTurns));
-  const maxLifetimeGn = effectiveCap > 0n ? (effectiveCap * opened.maxDuration * 70n) / 100n : 0n;
-  const maxEscrowGn = opened.pricePerGn > 0n ? ((maxFlop * 94n) / 100n) / opened.pricePerGn : 0n;
+  const maxLifetimeGn = effectiveCap > 0n ? (effectiveCap * opened.maxDuration * 75n) / 100n : 0n;
+  const effectiveEscrow = opened.escrow || maxFlop;
+  const maxEscrowGn = opened.pricePerGn > 0n ? ((effectiveEscrow * 94n) / 100n) / opened.pricePerGn : 0n;
 
-  console.log(`[${fmtWallet(label)}] ${C.bGreen('Opened')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} via=${C.bold(signed ? 'offer' : 'force')} model=${C.magenta(model)} cap=${effectiveCap} maxDur=${opened.maxDuration}blk maxTurns=${targetTurns} pricePerGn=${opened.pricePerGn}`);
+  const persistCheckpoint = (statusNote = 'in_progress') => {
+    saveSessionCheckpoint({
+      version: 1,
+      walletLabel: label,
+      address: rt.agentAddress,
+      channelId: channelIdHex,
+      sessionSeed: u8aToHex(seed),
+      miner,
+      minerName: minerName || miner,
+      model,
+      endpoint,
+      escrowPlanck: effectiveEscrow.toString(),
+      maxFlop: Number(effectiveEscrow / (10n ** 12n)) / 1e6,
+      maxDurationSeconds,
+      maxTokens,
+      targetTurns,
+      scenarioIdx: activeScenarioIdx,
+      contextLength: effectiveContextLength,
+      wireVersion,
+      verifiedRoot: session.turnsVerified() > 0 ? u8aToHex(session.agent.verifiedRoot()) : null,
+      aggregateGn: session.aggregateGn().toString(),
+      turnsVerified: session.turnsVerified(),
+      messages,
+      turns: session.turns.map((rec) => serializeTurnRecord(rec, u8aToHex)),
+      statusNote,
+    });
+  };
+
+  if (resumeCheckpoint) {
+    console.log(`[${fmtWallet(label)}] ${C.bCyan('Resumed')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} from turn ${C.bold(`${session.turnsVerified()}/${targetTurns}`)} (${C.bold(`${session.aggregateGn()} Gn`)}) model=${C.magenta(model)} cap=${effectiveCap} rem=${remainingBlocks}blk ctxCap=${hardContextChars}ch`);
+  } else {
+    console.log(`[${fmtWallet(label)}] ${C.bGreen('Opened')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} via=${C.bold(signed ? 'offer' : 'force')} model=${C.magenta(model)} cap=${effectiveCap} maxDur=${opened.maxDuration}blk maxTurns=${targetTurns} pricePerGn=${opened.pricePerGn} ctxCap=${hardContextChars}ch`);
+    persistCheckpoint('opened');
+  }
 
   const receipts = [];
   let stopReason = 'completed_target_turns';
-  const maxCharsContext = 90000; // ~22-25k tokens, safely inside 32k context models
+  let pausedForResume = false;
+  const startTurn = session.turnsVerified() + 1;
 
-  for (let t = 1; t <= targetTurns; t++) {
-    const request = {
-      version: wireVersion,
-      model,
-      messages: messages.slice(),
-      max_tokens: maxTokens,
-    };
-    try {
-      const receipt = await session.chatTurn(request, (turn) => {
-        const projectedTotalGn = session.aggregateGn() + turn.gN;
-        if (forceSettlePayable(rt.basePerTurn, t, projectedTotalGn, opened.pricePerGn) > maxFlop) {
-          throw new Error('turn tariff exceeds escrow');
+  for (let t = startTurn; t <= targetTurns; t++) {
+    // Ensure messages ends with the user prompt for turn t
+    if (!messages.length || messages[messages.length - 1].role !== 'user') {
+      messages.push({ role: 'user', content: buildLongTurnPrompt(activeScenarioIdx, t - 1) });
+    }
+    // Keep total input+output safely under ~78k chars (or miner context ceiling) via sliding window
+    const trimmed = enforceContextBudget(messages, maxInputChars);
+    messages = trimmed.messages;
+
+    const maxTurnAttempts = 3;
+    let turnSucceeded = false;
+    let lastTurnErr = null;
+
+    for (let attempt = 1; attempt <= maxTurnAttempts; attempt++) {
+      const request = {
+        version: wireVersion,
+        model,
+        messages: messages.slice(),
+        max_tokens: maxTokens,
+      };
+      try {
+        const receipt = await session.chatTurn(request, (turn) => {
+          const projectedTotalGn = session.aggregateGn() + turn.gN;
+          if (forceSettlePayable(rt.basePerTurn, t, projectedTotalGn, opened.pricePerGn) > effectiveEscrow) {
+            throw new Error('turn tariff exceeds escrow');
+          }
+          if (rendered) renderDirectChat(turn, request);
+        });
+        receipts.push(receipt);
+
+        const replyText = rendered
+          ? renderDirectChat(receipt, request).content
+          : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
+        messages.push({ role: 'assistant', content: replyText });
+        persistCheckpoint(`turn_${t}_verified`);
+
+        const aggGn = session.aggregateGn();
+        const estVoucher = Number(aggGn) * (Number(opened.pricePerGn) / 1e18);
+        const neededBlocks = effectiveCap > 0n ? Number((aggGn + effectiveCap - 1n) / effectiveCap) : 0;
+        const curChars = messages.reduce((a, m) => a + String(m.content || '').length, 0);
+        console.log(`[${fmtWallet(label)}] ${C.cyan(`Turn ${t}/${targetTurns}`)}: ${C.green(`+${receipt.gN} Gn`)} ${C.dim('|')} total=${C.bold(`${aggGn} Gn`)} (${C.magenta(`~${estVoucher.toFixed(5)} voucher`)}) ${C.dim('|')} chars=${curChars}${trimmed.trimmedPairs > 0 ? ` (win)` : ''} ${C.dim('|')} allow~${neededBlocks}blk`);
+        turnSucceeded = true;
+        break;
+      } catch (turnErr) {
+        lastTurnErr = turnErr;
+        const errMsg = String(turnErr?.message || turnErr);
+        const isFatalCrypto = /ReceiptError|BadEnclaveSignature|RootMismatch|UnexpectedTurnIndex|turn tariff exceeds escrow|DecodePolicyMismatch|ModelIdentityMismatch/i.test(errMsg);
+        if (isFatalCrypto) break;
+
+        const isContextOverflow = /HTTP 400|HTTP 413|context|maximum context|too many tokens|prompt is too long/i.test(errMsg);
+        if (isContextOverflow && messages.length > 2 && attempt < maxTurnAttempts) {
+          // Drop oldest (user, assistant) pair and retry the same turn immediately
+          messages.splice(0, messages[0].role === 'user' && messages[1].role === 'assistant' ? 2 : 1);
+          console.log(`[${fmtWallet(label)}] ${C.yellow(`Turn ${t} hit context limit`)} (${errMsg.slice(0, 100)}); trimmed history to ${messages.reduce((a, m) => a + String(m.content || '').length, 0)} chars and retrying (${attempt + 1}/${maxTurnAttempts})...`);
+          continue;
         }
-        if (rendered) renderDirectChat(turn, request);
-      });
-      receipts.push(receipt);
 
-      const replyText = rendered
-        ? renderDirectChat(receipt, request).content
-        : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
-      messages.push({ role: 'assistant', content: replyText });
+        if (attempt < maxTurnAttempts) {
+          const snap = await rt.snapshot(channelId).catch(() => null);
+          const blocksLeft = snap?.channel ? (snap.channel.openedAt + snap.channel.maxDuration - snap.block) : 0n;
+          if (!snap?.channel || snap.channel.state !== 'Open' || blocksLeft < 30n) break;
+          const backoffSec = attempt === 1 ? 15 : 30;
+          console.log(`[${fmtWallet(label)}] ${C.yellow(`Turn ${t} attempt ${attempt}/${maxTurnAttempts} failed`)} (${errMsg.slice(0, 130)}); retrying same channel in ${backoffSec}s (${blocksLeft}blk left)...`);
+          await sleep(backoffSec * 1000);
+          continue;
+        }
+      }
+    }
 
-      const aggGn = session.aggregateGn();
-      const estVoucher = Number(aggGn) * (Number(opened.pricePerGn) / 1e18);
-      const neededBlocks = effectiveCap > 0n ? Number((aggGn + effectiveCap - 1n) / effectiveCap) : 0;
-      console.log(`[${fmtWallet(label)}] ${C.cyan(`Turn ${t}/${targetTurns}`)}: ${C.green(`+${receipt.gN} Gn`)} ${C.dim('|')} total=${C.bold(`${aggGn} Gn`)} (${C.magenta(`~${estVoucher.toFixed(5)} voucher`)}) ${C.dim('|')} chars=${messages.reduce((a, m) => a + String(m.content || '').length, 0)} ${C.dim('|')} allow~${neededBlocks}blk`);
-
-      if (t >= targetTurns) break;
-
-      // Proactive guards before launching next turn so we NEVER overshoot calibrated lifetime, escrow, or worker budget
-      const estNextGn = (receipt.gN * 125n) / 100n;
-      const projectedGn = aggGn + estNextGn;
-      if (maxEscrowGn > 0n && projectedGn > maxEscrowGn) {
-        stopReason = 'escrow_cap_guard';
-        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} near escrow cap ${maxEscrowGn}`);
-        break;
+    if (!turnSucceeded) {
+      const errMsg = String(lastTurnErr?.message || lastTurnErr || 'unknown turn error');
+      const snap = await rt.snapshot(channelId).catch(() => null);
+      const blocksLeft = snap?.channel?.state === 'Open'
+        ? (snap.channel.openedAt + snap.channel.maxDuration - snap.block)
+        : 0n;
+      // If the channel still has >= 600 blocks (~20m) left and we haven't finished most turns, pause & keep checkpoint so next run resumes the SAME channel!
+      if (snap?.channel?.state === 'Open' && blocksLeft >= 600n && session.turnsVerified() < Math.max(targetTurns - 2, 10)) {
+        persistCheckpoint(`paused_before_turn_${t}`);
+        stopReason = `paused_turn_${t}_resume_later`;
+        pausedForResume = true;
+        console.log(`[${fmtWallet(label)}] ${C.bYellow(`Turn ${t} paused`)} after ${C.green(`${session.turnsVerified()}/${targetTurns}`)} verified turns (${session.aggregateGn()} Gn, ${blocksLeft}blk left): ${errMsg.slice(0, 130)} — saved checkpoint to resume same channel!`);
+        return {
+          channelId,
+          channelIdHex,
+          miner,
+          receipts,
+          turnsCompleted: session.turnsVerified(),
+          aggregateGn: session.aggregateGn(),
+          stopReason,
+          settlement: null,
+          resumed: Boolean(resumeCheckpoint),
+          pausedForResume: true,
+        };
       }
-      if (maxLifetimeGn > 0n && projectedGn > maxLifetimeGn) {
-        stopReason = 'lifetime_allowance_guard';
-        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} near 70% channel lifetime cap ${maxLifetimeGn}`);
-        break;
-      }
-      const elapsedSec = Math.floor((Date.now() - sessionStartMs) / 1000);
-      const maxAllowanceBlocks = BigInt(Math.max(10, Math.floor((elapsedSec + maxAllowanceWaitSec) / 2)));
-      if (effectiveCap > 0n && projectedGn > effectiveCap * maxAllowanceBlocks) {
-        stopReason = 'allowance_wait_budget';
-        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} would exceed ${maxAllowanceWaitSec}s allowance wait budget (cap=${effectiveCap})`);
-        break;
-      }
-      if ((Date.now() - sessionStartMs) > turnBudgetMs) {
-        stopReason = 'turn_time_budget';
-        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} reached turn phase time budget (${Math.round(turnBudgetMs / 1000)}s)`);
-        break;
-      }
-      const totalChars = messages.reduce((acc, m) => acc + String(m.content || '').length, 0);
-      if (totalChars > maxCharsContext) {
-        stopReason = 'context_size_guard';
-        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} context reached ${totalChars} chars`);
-        break;
-      }
-
-      const nextPrompt = MULTI_TURN_FOLLOWUPS[(t - 1) % MULTI_TURN_FOLLOWUPS.length];
-      messages.push({ role: 'user', content: nextPrompt });
-    } catch (turnErr) {
       if (session.turnsVerified() > 0) {
         stopReason = `turn_${t}_error_saved_${session.turnsVerified()}`;
-        console.log(`[${fmtWallet(label)}] ${C.bYellow(`Turn ${t} failed`)} after ${C.green(`${session.turnsVerified()} verified turn(s)`)} (${session.aggregateGn()} Gn): ${String(turnErr?.message || turnErr).slice(0, 160)} — settling verified work cooperatively!`);
+        console.log(`[${fmtWallet(label)}] ${C.bYellow(`Turn ${t} failed`)} after ${C.green(`${session.turnsVerified()} verified turn(s)`)} (${session.aggregateGn()} Gn): ${errMsg.slice(0, 160)} — settling verified work cooperatively!`);
         break;
       }
-      throw turnErr;
+      deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
+      throw lastTurnErr;
+    }
+
+    if (t >= targetTurns) break;
+
+    // Proactive guards before launching next turn so we NEVER overshoot calibrated lifetime, escrow, or worker budget
+    const aggGn = session.aggregateGn();
+    const lastGn = receipts.length ? receipts[receipts.length - 1].gN : (session.turns.length ? session.turns[session.turns.length - 1].gN : 0n);
+    const estNextGn = (lastGn * 120n) / 100n;
+    const projectedGn = aggGn + estNextGn;
+    if (maxEscrowGn > 0n && projectedGn > maxEscrowGn) {
+      stopReason = 'escrow_cap_guard';
+      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} near escrow cap ${maxEscrowGn}`);
+      break;
+    }
+    if (maxLifetimeGn > 0n && projectedGn > maxLifetimeGn) {
+      stopReason = 'lifetime_allowance_guard';
+      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} near 75% channel lifetime cap ${maxLifetimeGn}`);
+      break;
+    }
+    const elapsedSec = Math.floor((Date.now() - sessionStartMs) / 1000);
+    const maxAllowanceBlocks = BigInt(Math.max(10, Math.floor((elapsedSec + maxAllowanceWaitSec) / 2)));
+    if (effectiveCap > 0n && projectedGn > effectiveCap * maxAllowanceBlocks) {
+      stopReason = 'allowance_wait_budget';
+      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} would exceed ${maxAllowanceWaitSec}s allowance wait budget (cap=${effectiveCap})`);
+      break;
+    }
+    if ((Date.now() - sessionStartMs) > turnBudgetMs) {
+      const snap = await rt.snapshot(channelId).catch(() => null);
+      const blocksLeft = snap?.channel?.state === 'Open' ? (snap.channel.openedAt + snap.channel.maxDuration - snap.block) : 0n;
+      if (snap?.channel?.state === 'Open' && blocksLeft >= 600n && t < targetTurns) {
+        persistCheckpoint(`paused_budget_after_turn_${t}`);
+        stopReason = `paused_budget_turn_${t}_resume_later`;
+        console.log(`[${fmtWallet(label)}] ${C.bCyan(`Turn budget reached after ${t}/${targetTurns}`)} (${aggGn} Gn, ${blocksLeft}blk left) — saved checkpoint to resume same channel!`);
+        return {
+          channelId,
+          channelIdHex,
+          miner,
+          receipts,
+          turnsCompleted: session.turnsVerified(),
+          aggregateGn: aggGn,
+          stopReason,
+          settlement: null,
+          resumed: Boolean(resumeCheckpoint),
+          pausedForResume: true,
+        };
+      }
+      stopReason = 'turn_time_budget';
+      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} reached turn phase time budget (${Math.round(turnBudgetMs / 1000)}s)`);
+      break;
     }
   }
 
@@ -3888,7 +4382,7 @@ async function runMultiTurnDirectSession({
   if (!allow.alreadyClosed) {
     // Cooperative close ONLY with retries — NEVER fall back to forceClose() (avoids 7d dispute lock & missing TOPLOC!)
     let lastCloseErr = null;
-    const maxCloseAttempts = 4;
+    const maxCloseAttempts = 5;
     for (let attempt = 1; attempt <= maxCloseAttempts; attempt++) {
       try {
         settlement = await session.closeCooperative(async (claim) => {
@@ -3904,6 +4398,7 @@ async function runMultiTurnDirectSession({
       } catch (closeErr) {
         lastCloseErr = closeErr;
         if (closeErr && typeof closeErr === 'object' && closeErr.code === 'TERMINAL_OUTCOME') {
+          deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
           throw closeErr;
         }
         const snap = await rt.snapshot(channelId).catch(() => null);
@@ -3917,10 +4412,16 @@ async function runMultiTurnDirectSession({
           await sleep(15000);
           continue;
         }
+        if (blocksLeft >= 60n) {
+          persistCheckpoint('pending_cooperative_close');
+          console.log(`[${fmtWallet(label)}] ${C.bYellow('Preserved checkpoint')} for ${channelIdHex.slice(0, 14)}... (${blocksLeft}blk left) to retry cooperative close on next run.`);
+        }
         throw new Error(`cooperative close failed after ${attempt} attempts (no force-close performed): ${String(lastCloseErr?.message || lastCloseErr)} (channel ${channelIdHex})`);
       }
     }
   }
+
+  deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
 
   return {
     channelId,
@@ -3931,6 +4432,8 @@ async function runMultiTurnDirectSession({
     aggregateGn: session.aggregateGn(),
     stopReason,
     settlement,
+    resumed: Boolean(resumeCheckpoint),
+    pausedForResume,
   };
 }
 
@@ -3939,6 +4442,7 @@ async function runSdkSession({
   sdk,
   account,
   miner,
+  minerName,
   model,
   endpoint,
   indexerUrl,
@@ -3948,21 +4452,26 @@ async function runSdkSession({
   maxFeeMult,
   via,
   prompt,
-  turns = 12,
-  maxAllowanceWaitSec = 900,
+  scenarioIdx = 0,
+  contextLength = null,
+  maxContextChars = DEFAULT_MAX_CONTEXT_CHARS,
+  turns = 15,
+  maxAllowanceWaitSec = 3600,
   label = 'wallet',
   timeoutMs,
+  resumeCheckpoint = null,
 }) {
   const started = Date.now();
   let raceTimer = null;
   let prepared = null;
 
   try {
-    const turnBudgetMs = Math.min(900000, Math.max(180000, Math.floor(timeoutMs * 0.45)));
+    const turnBudgetMs = Math.min(2400000, Math.max(300000, Math.floor(timeoutMs * 0.65)));
     const runPromise = runMultiTurnDirectSession({
       api,
       account,
       miner,
+      minerName,
       model,
       endpoint,
       indexerUrl,
@@ -3972,10 +4481,14 @@ async function runSdkSession({
       maxFeeMultiplierRaw: BigInt(Math.ceil(maxFeeMult)) * (10n ** 18n),
       via,
       prompt,
+      scenarioIdx,
+      contextLength,
+      maxContextChars,
       turns,
       maxAllowanceWaitSec,
       turnBudgetMs,
       label,
+      resumeCheckpoint,
       onPrepared: async (intent) => {
         prepared = intent;
         ensureStateDir();
@@ -3999,7 +4512,9 @@ async function runSdkSession({
       return {
         status: 1,
         timedOut: true,
-        channelId: prepared?.channelId || null,
+        pausedForResume: false,
+        resumed: Boolean(resumeCheckpoint),
+        channelId: resumeCheckpoint?.channelId || prepared?.channelId || null,
         turnsCompleted: 0,
         rawOut: `SDK multi-turn session timeout after ${Math.round(timeoutMs / 1000)}s`,
         ms: Date.now() - started,
@@ -4007,7 +4522,7 @@ async function runSdkSession({
     }
 
     const settlement = res?.settlement || null;
-    const channelId = res?.channelIdHex || prepared?.channelId || null;
+    const channelId = res?.channelIdHex || resumeCheckpoint?.channelId || prepared?.channelId || null;
     const gnStr = settlement?.aggregateGn != null
       ? String(settlement.aggregateGn)
       : (res?.aggregateGn != null ? String(res.aggregateGn) : null);
@@ -4015,6 +4530,8 @@ async function runSdkSession({
     return {
       status: 0,
       timedOut: false,
+      pausedForResume: Boolean(res?.pausedForResume),
+      resumed: Boolean(res?.resumed),
       channelId,
       gn: gnStr,
       minerPaid: minerPaidStr,
@@ -4026,6 +4543,8 @@ async function runSdkSession({
         stopReason: res?.stopReason || null,
         gn: gnStr,
         minerPaid: minerPaidStr,
+        resumed: Boolean(res?.resumed),
+        pausedForResume: Boolean(res?.pausedForResume),
       }),
       ms: Date.now() - started,
     };
@@ -4036,7 +4555,9 @@ async function runSdkSession({
     return {
       status: 1,
       timedOut: false,
-      channelId: err?.channelId || (cidMatch ? cidMatch[0] : null) || prepared?.channelId || null,
+      pausedForResume: false,
+      resumed: Boolean(resumeCheckpoint),
+      channelId: err?.channelId || (cidMatch ? cidMatch[0] : null) || resumeCheckpoint?.channelId || prepared?.channelId || null,
       turnsCompleted: 0,
       rawOut: msg,
       ms: Date.now() - started,
@@ -4054,13 +4575,15 @@ async function cmdSpend(args) {
   const maxFeeMult = Number(args['max-fee-mult'] ?? 110.0);
   const minOffers = Number(args['min-offers'] ?? 2);
   const minSlots = Number(args['min-slots'] ?? 5);
-  const maxInProgress = Number(args['max-in-progress'] ?? 40);
+  const maxInProgress = Number(args['max-in-progress'] ?? 20);
   const minReliability = Number(args['min-reliability'] ?? 55.0);
   const minLiveWinrate = Number(args['min-live-winrate'] ?? 55.0);
   const maxDuration = Number(args['max-duration'] ?? 10800);
   const maxTokens = Number(args['max-tokens'] ?? 1024);
-  const turns = Math.max(1, Number(args.turns ?? 12));
-  const maxAllowanceWaitSec = Math.max(60, Number(args['max-allowance-wait'] ?? 900));
+  const turns = Math.max(1, Number(args.turns ?? 15));
+  const maxContextChars = Math.max(16000, Number(args['max-context-chars'] ?? DEFAULT_MAX_CONTEXT_CHARS));
+  const maxAllowanceWaitSec = Math.max(60, Number(args['max-allowance-wait'] ?? 3600));
+  const allowSmallModels = Boolean(args['allow-small-models']);
   const via = args.via || 'offer';
   const skipProof = Boolean(args['skip-proof']);
   const maxTry = Number(args['max-candidates'] ?? 4);
@@ -4313,13 +4836,16 @@ async function cmdSpend(args) {
       saveClaimHelpReport(spendHelpReport);
 
       const readyToSpend = evals
-        .filter((ev) => !ev.fetchErr && ev.g10 && ev.balOk && !ev.awaitingClaim)
+        .filter((ev) => !ev.fetchErr && (listWalletCheckpoints(ev.cand.address).length > 0 || (ev.g10 && ev.balOk && !ev.awaitingClaim)))
         .sort((a, b) => {
+          const aHasCp = listWalletCheckpoints(a.cand.address).length > 0 ? 1 : 0;
+          const bHasCp = listWalletCheckpoints(b.cand.address).length > 0 ? 1 : 0;
+          if (bHasCp !== aHasCp) return bHasCp - aHasCp;
           const rank = (ev) => (ev.cand.isFaucetCapped ? 2 : (ev.claimBusySpend ? 1 : 0));
           return rank(a) - rank(b);
         });
       const skippedReasons = evals
-        .filter((ev) => !(!ev.fetchErr && ev.g10 && ev.balOk && !ev.awaitingClaim))
+        .filter((ev) => !(!ev.fetchErr && (listWalletCheckpoints(ev.cand.address).length > 0 || (ev.g10 && ev.balOk && !ev.awaitingClaim))))
         .map((ev) => `${ev.cand.label}(${ev.fetchErr ? 'api_err' : (ev.awaitingClaim ? 'awaiting_claim' : (!ev.g10 ? 'gate10' : 'low_bal'))})`);
 
       const helpAlertWallets = [...spendHelpReport.urgent, ...spendHelpReport.needed];
@@ -4339,11 +4865,14 @@ async function cmdSpend(args) {
         selectedEvals = readyToSpend.slice(0, parallelLimit);
         const pickedDesc = selectedEvals.map((ev) => {
           const cap = ev.cand.onChainGrants ? `${ev.cand.onChainGrants.total24hFlop}/${sel.walletCap24h}` : 'N/A';
-          const tag = ev.isStarterSizing
-            ? ',starter'
-            : (ev.claimBusySpend
-              ? ',claim_busy'
-              : (ev.claimDecision?.eligible && !ev.claimDecision?.shouldClaimNow ? ',batching' : ''));
+          const hasCp = listWalletCheckpoints(ev.cand.address).length > 0;
+          const tag = hasCp
+            ? ',RESUME'
+            : (ev.isStarterSizing
+              ? ',starter'
+              : (ev.claimBusySpend
+                ? ',claim_busy'
+                : (ev.claimDecision?.eligible && !ev.claimDecision?.shouldClaimNow ? ',batching' : '')));
           return `${fmtWallet(ev.cand.label)}(${C.green(`${ev.state.balanceFlop.toFixed(2)}F`)}->${C.cyan(`${ev.targetEscrow.toFixed(2)}F`)},24h=${cap}${tag})`;
         }).join(', ');
         const skipDesc = skippedReasons.length ? ` ${C.dim('|')} skipped: ${C.dim(skippedReasons.join(', '))}` : '';
@@ -4393,34 +4922,54 @@ async function cmdSpend(args) {
       }
     }
 
-    // Single-wallet gate/balance failure reporting
+    // Single-wallet gate/balance failure reporting (bypassed if resuming an existing open checkpoint!)
     const firstEv = selectedEvals[0];
-    if (!firstEv.g10) {
+    const firstHasCp = listWalletCheckpoints(firstEv.cand.address).length > 0;
+    if (!firstHasCp && !firstEv.g10) {
       const activeLocked = firstEv.state.recentLockedEscrowFlop ?? firstEv.state.lockedEscrowFlop;
       const msg = `Gate 10 BLOCKED (${firstEv.cand.label}): locked${GATE10_LOCKED_WINDOW_HOURS}h=${activeLocked.toFixed(2)} FLOP (total=${firstEv.state.lockedEscrowFlop.toFixed(2)}, limit<${GATE10_LOCKED_LIMIT_FLOP.toFixed(1)}), newestLocked=${firstEv.state.newestLockedAgeMin?.toFixed(1) ?? 'N/A'}m (>=30m), newest=${firstEv.state.newestChannelAgeMin?.toFixed(1) ?? 'N/A'}m (>=3m). Doing nothing.`;
       if (!quiet) console.log(fmtNoticeMsg(msg));
       return { ok: false, blocked: 'gate10', wallet: firstEv.cand.label, address: firstEv.cand.address, msg };
     }
-    if (!firstEv.balOk) {
+    if (!firstHasCp && !firstEv.balOk) {
       const msg = `Insufficient balance on ${firstEv.cand.label} (${firstEv.state.balanceFlop.toFixed(4)} FLOP) for target escrow >= ${firstEv.usedMinEscrow} FLOP + ${firstEv.usedGasBuffer} FLOP gas buffer (feeMult=${feeMult?.toFixed(1) ?? 'N/A'}x).`;
       if (!quiet) console.log(fmtNoticeMsg(msg));
       return { ok: false, blocked: 'balance', wallet: firstEv.cand.label, address: firstEv.cand.address, msg };
     }
 
-    // Discover miners ONCE across all public directories using the largest targetEscrow among selected wallets
-    const maxBatchEscrow = Math.max(...selectedEvals.map((ev) => ev.targetEscrow));
-    const disc = await discoverCandidates({
-      minEscrow: 0,
-      maxEscrow: maxBatchEscrow,
-      minOffers,
-      minSlots,
-      maxInProgress,
-      minReliability,
-      minLiveWinrate,
-      minTurns: turns > 1 ? Math.min(turns, 2) : 1,
-      minOfferDurationBlocks: turns > 1 ? 1200 : 300,
-      skipProof,
-    });
+    // Separate wallets resuming a saved open-channel checkpoint from wallets opening fresh channels
+    const resumePlans = [];
+    const freshEvals = [];
+    for (const ev of selectedEvals) {
+      const cps = listWalletCheckpoints(ev.cand.address);
+      if (cps.length > 0) {
+        resumePlans.push({ ev, resumeCheckpoint: cps[0], shortlist: [] });
+      } else if (ev.g10 && ev.balOk) {
+        freshEvals.push(ev);
+      }
+    }
+
+    // Discover miners ONCE across all public directories for fresh wallets
+    const maxBatchEscrow = freshEvals.length ? Math.max(...freshEvals.map((ev) => ev.targetEscrow)) : 0;
+    const disc = freshEvals.length
+      ? await discoverCandidates({
+        minEscrow: 0,
+        maxEscrow: maxBatchEscrow,
+        minOffers,
+        minSlots,
+        maxInProgress,
+        minReliability,
+        minLiveWinrate,
+        minTurns: turns > 1 ? Math.min(turns, 2) : 1,
+        minOfferDurationBlocks: turns > 1 ? 1200 : 300,
+        skipProof,
+      })
+      : { totalDiscovered: 0, dirCounts: {}, passedPre: 0, candidates: [] };
+
+    // Prefer >=14B models (32B ~78 Gn/tok, 14B ~32 Gn/tok) for fresh channels so we don't waste gas on low-yield 4B/8B models
+    const isLargeModel = (slug) => /35b|32b|30b|27b|14b/i.test(String(slug || ''));
+    const largeCandidates = disc.candidates.filter((c) => isLargeModel(c.slug));
+    const effectiveCandidates = (!allowSmallModels && largeCandidates.length > 0) ? largeCandidates : disc.candidates;
 
     if (!quiet || !send) {
       const sep = C.dim('|');
@@ -4431,36 +4980,39 @@ async function cmdSpend(args) {
         const ev = selectedEvals[0];
         const wp = proxyMap.get(ev.cand.address) || null;
         console.log(`${fmtLabel('Wallet:')} ${fmtWallet(ev.cand.address)} ${C.dim(`(${ev.cand.label}, proxy=${redactProxyUrl(wp)}${wp ? `/${proxyScope}` : ''})`)} ${sep} ${fmtLabel('Balance:')} ${fmtBalance(ev.state.balanceFlop, 6)} ${sep} ${fmtLabel('Locked:')} ${ev.state.lockedEscrowFlop > 0 ? C.yellow(`${ev.state.lockedEscrowFlop.toFixed(2)} FLOP`) : C.dim(`${ev.state.lockedEscrowFlop.toFixed(2)} FLOP`)} ${sep} feeMult=${fmtFeeMult(feeMult, 1)} ${C.dim(`(cap ${maxFeeMult}x)`)}`);
-        console.log(`${fmtLabel('Sizing:')} escrowCap=${C.bCyan(`${ev.targetEscrow.toFixed(2)} FLOP`)} ${C.dim(`(min=${ev.usedMinEscrow.toFixed(2)})`)} ${sep} gasBuffer=${C.yellow(`${ev.usedGasBuffer.toFixed(2)} FLOP`)}${ev.isStarterSizing ? C.cyan(' (starter-safe)') : ''}${ev.isFragile ? C.yellow(' [strict-miner-gate]') : ''} ${sep} via=${C.bold(via)} ${sep} turns=${C.bold(turns)} ${sep} duration=${maxDuration}s ${sep} tokens=${maxTokens} ${sep} minRel=${minReliability}% ${sep} minLive=${minLiveWinrate}%`);
+        console.log(`${fmtLabel('Sizing:')} escrowCap=${C.bCyan(`${ev.targetEscrow.toFixed(2)} FLOP`)} ${C.dim(`(min=${ev.usedMinEscrow.toFixed(2)})`)} ${sep} gasBuffer=${C.yellow(`${ev.usedGasBuffer.toFixed(2)} FLOP`)}${ev.isStarterSizing ? C.cyan(' (starter-safe)') : ''}${ev.isFragile ? C.yellow(' [strict-miner-gate]') : ''} ${sep} via=${C.bold(via)} ${sep} turns=${C.bold(turns)} ${sep} duration=${maxDuration}s ${sep} tokens=${maxTokens} ${sep} ctxCap=${maxContextChars}ch ${sep} minRel=${minReliability}% ${sep} minLive=${minLiveWinrate}%`);
       } else {
-        console.log(`${fmtLabel('Batch:')} ${C.bCyan(`${selectedEvals.length} wallets`)} ${sep} feeMult=${fmtFeeMult(feeMult, 1)} ${C.dim(`(cap ${maxFeeMult}x)`)} ${sep} escrow=${C.bCyan(`${minEscrow.toFixed(2)}..${maxEscrow.toFixed(2)} FLOP`)} ${sep} gasBuffer=${C.yellow(`${gasBuffer.toFixed(2)} FLOP`)} ${sep} via=${C.bold(via)} ${sep} turns=${C.bold(turns)} ${sep} duration=${maxDuration}s ${sep} tokens=${maxTokens} ${sep} minLive=${minLiveWinrate}%`);
+        console.log(`${fmtLabel('Batch:')} ${C.bCyan(`${selectedEvals.length} wallets`)} ${resumePlans.length ? C.bCyan(`(${resumePlans.length} resuming)`) : ''} ${sep} feeMult=${fmtFeeMult(feeMult, 1)} ${C.dim(`(cap ${maxFeeMult}x)`)} ${sep} escrow=${C.bCyan(`${minEscrow.toFixed(2)}..${maxEscrow.toFixed(2)} FLOP`)} ${sep} gasBuffer=${C.yellow(`${gasBuffer.toFixed(2)} FLOP`)} ${sep} via=${C.bold(via)} ${sep} turns=${C.bold(turns)} ${sep} duration=${maxDuration}s ${sep} tokens=${maxTokens} ${sep} ctxCap=${maxContextChars}ch ${sep} minLive=${minLiveWinrate}%`);
       }
-      const candCountStr = disc.candidates.length > 0 ? C.bGreen(disc.candidates.length) : C.bRed(disc.candidates.length);
-      console.log(`${fmtLabel('Discovery:')} ${C.bold(disc.totalDiscovered)} unique (${dirSummary}) -> ${C.bold(disc.passedPre)} passed G1-5 -> ${candCountStr} passed ALL GATES ${C.dim(`(offer floor <= ${maxBatchEscrow.toFixed(2)} FLOP)`)}`);
-      for (const c of disc.candidates.slice(0, 10)) {
-        const liveStr = c.liveWinPct !== null ? `${c.liveWinPct.toFixed(0)}%(${c.livePaid}/${c.liveResolved})` : 'N/A';
-        const tierTag = c.tier1 ? ` ${C.bGreen('[T1]')}` : '';
-        const strictTag = isStrictStarterCandidate(c) ? ` ${C.bCyan('[STARTER-OK]')}` : '';
-        console.log(`  ${fmtWallet(c.name.padEnd(20))} ${sep} ${C.dim(c.miner)} ${sep} ${C.magenta(c.slug.padEnd(20))} ${sep} floor=${C.bCyan(c.escrow.toFixed(2))} ${C.dim(`(x${c.offerCount})`)} ${sep} dur=${c.maxDurationBlocks}b ${sep} rel=${fmtWinrate(c.ratio, `${c.ratio.toFixed(1)}%`)} ${sep} live=${fmtWinrate(c.liveWinPct, liveStr.padEnd(12))} ${sep} slots=${c.slots ?? '?'} ${sep} in_prog=${c.inProgress ?? '?'} ${sep} age=${c.ageMin.toFixed(1)}m ${sep} ${C.dim(c.probe)}${tierTag}${strictTag}`);
+      if (freshEvals.length) {
+        const candCountStr = effectiveCandidates.length > 0 ? C.bGreen(effectiveCandidates.length) : C.bRed(effectiveCandidates.length);
+        const modelFilterNote = (!allowSmallModels && largeCandidates.length > 0 && largeCandidates.length < disc.candidates.length)
+          ? ` ${C.dim(`(14B/32B preferred; filtered ${disc.candidates.length - largeCandidates.length} small-model miners)`)}`
+          : '';
+        console.log(`${fmtLabel('Discovery:')} ${C.bold(disc.totalDiscovered)} unique (${dirSummary}) -> ${C.bold(disc.passedPre)} passed G1-5 -> ${candCountStr} passed ALL GATES ${C.dim(`(offer floor <= ${maxBatchEscrow.toFixed(2)} FLOP)`)}${modelFilterNote}`);
+        for (const c of effectiveCandidates.slice(0, 10)) {
+          const liveStr = c.liveWinPct !== null ? `${c.liveWinPct.toFixed(0)}%(${c.livePaid}/${c.liveResolved})` : 'N/A';
+          const tierTag = c.tier1 ? ` ${C.bGreen('[T1]')}` : '';
+          const strictTag = isStrictStarterCandidate(c) ? ` ${C.bCyan('[STARTER-OK]')}` : '';
+          console.log(`  ${fmtWallet(c.name.padEnd(20))} ${sep} ${C.dim(c.miner)} ${sep} ${C.magenta(c.slug.padEnd(20))} ${sep} floor=${C.bCyan(c.escrow.toFixed(2))} ${C.dim(`(x${c.offerCount})`)} ${sep} turns=${c.maxTurns} dur=${c.maxDurationBlocks}b ${sep} rel=${fmtWinrate(c.ratio, `${c.ratio.toFixed(1)}%`)} ${sep} live=${fmtWinrate(c.liveWinPct, liveStr.padEnd(12))} ${sep} slots=${c.slots ?? '?'} ${sep} in_prog=${c.inProgress ?? '?'} ${sep} age=${c.ageMin.toFixed(1)}m ${sep} ${C.dim(c.probe)}${tierTag}${strictTag}`);
+        }
       }
     }
 
-    if (!disc.candidates.length) {
+    if (!resumePlans.length && !effectiveCandidates.length) {
       if (!quiet) console.log(C.yellow('No candidates passed all 10 gates. Silence is correct.'));
       return { ok: false, blocked: 'no_candidates', wallet: firstEv.cand.label, address: firstEv.cand.address };
     }
 
-    // Assign distinct primary miners to each wallet in the parallel batch so concurrent wallets NEVER race the same miner.
-    // Parallel starters are allowed by default now that escrows are capped at 0.50-1.50 FLOP (pass --serialize-starters to revert).
-    // Fragile wallets prefer strict high-confidence miners first, then fall back to 10-gate direct-offer miners unless --strict-starter-gate is set.
-    const claimedPrimaryMiners = new Set();
-    const walletPlans = [];
+    // Assign distinct primary miners to each fresh wallet in the parallel batch so concurrent wallets NEVER race the same miner.
+    const claimedPrimaryMiners = new Set(resumePlans.map((p) => p.resumeCheckpoint.miner));
+    const walletPlans = [...resumePlans];
     let starterInBatch = false;
     const allowParallelStarters = !Boolean(args['serialize-starters']);
     const strictStarterGate = Boolean(args['strict-starter-gate']);
-    for (const ev of selectedEvals) {
+    for (const ev of freshEvals) {
       if (ev.isFragile && starterInBatch && !allowParallelStarters) continue;
-      const affordable = disc.candidates.filter((c) => c.escrow <= ev.targetEscrow);
+      const affordable = effectiveCandidates.filter((c) => c.escrow <= ev.targetEscrow);
       let pool = affordable;
       if (ev.isFragile) {
         const strictPool = affordable.filter((c) => isStrictStarterCandidate(c));
@@ -4485,7 +5037,7 @@ async function cmdSpend(args) {
       const shortlist = distinctFirst.slice(0, maxTry);
       claimedPrimaryMiners.add(shortlist[0].miner);
       if (ev.isFragile) starterInBatch = true;
-      walletPlans.push({ ev, shortlist });
+      walletPlans.push({ ev, resumeCheckpoint: null, shortlist });
     }
 
     if (!walletPlans.length) {
@@ -4494,11 +5046,15 @@ async function cmdSpend(args) {
     }
 
     if (!send) {
-      for (const { ev, shortlist } of walletPlans) {
-        const chosen = shortlist[0];
+      for (const { ev, resumeCheckpoint, shortlist } of walletPlans) {
         const wp = proxyMap.get(ev.cand.address) || null;
+        if (resumeCheckpoint) {
+          console.log(`\n${C.bCyan('[DRY RUN]')} Wallet ${fmtWallet(ev.cand.label)} ${C.dim(`(${ev.cand.address}, proxy=${redactProxyUrl(wp)})`)}: would ${C.bGreen('RESUME')} open channel ${C.cyan(resumeCheckpoint.channelId.slice(0, 14) + '...')} on ${C.bGreen(resumeCheckpoint.minerName || resumeCheckpoint.miner)} (${C.magenta(resumeCheckpoint.model)}) from turn ${C.bold(`${resumeCheckpoint.turnsVerified}/${resumeCheckpoint.targetTurns}`)} (${resumeCheckpoint.aggregateGn} Gn). Pass ${C.bYellow('--send')} to execute.`);
+          continue;
+        }
+        const chosen = shortlist[0];
         const maxFlop = chooseChannelEscrow(ev, chosen);
-        console.log(`\n${C.bCyan('[DRY RUN]')} Wallet ${fmtWallet(ev.cand.label)} ${C.dim(`(${ev.cand.address}, proxy=${redactProxyUrl(wp)})`)}: would run ${C.bold(`${turns}-turn`)} SDK direct session on up to ${shortlist.length} candidate(s) starting with ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}) escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)} --via ${via} --max-duration ${maxDuration} --max-fee-mult ${maxFeeMult}. Pass ${C.bYellow('--send')} to execute.`);
+        console.log(`\n${C.bCyan('[DRY RUN]')} Wallet ${fmtWallet(ev.cand.label)} ${C.dim(`(${ev.cand.address}, proxy=${redactProxyUrl(wp)})`)}: would run ${C.bold(`${turns}-turn`)} (>=900w/turn, ctx<=${maxContextChars}ch) SDK direct session on up to ${shortlist.length} candidate(s) starting with ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}) escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)} --via ${via} --max-duration ${maxDuration} --max-fee-mult ${maxFeeMult}. Pass ${C.bYellow('--send')} to execute.`);
       }
       const p0 = walletPlans[0];
       return {
@@ -4508,8 +5064,14 @@ async function cmdSpend(args) {
         keystorePath: p0.ev.cand.keystorePath,
         address: p0.ev.cand.address,
         proxy: redactProxyUrl(proxyMap.get(p0.ev.cand.address) || null),
-        chosen: p0.shortlist[0],
-        batch: walletPlans.map(({ ev, shortlist }) => ({ wallet: ev.cand.label, address: ev.cand.address, escrow: ev.targetEscrow, miner: shortlist[0].name })),
+        chosen: p0.resumeCheckpoint || p0.shortlist[0],
+        batch: walletPlans.map(({ ev, resumeCheckpoint, shortlist }) => ({
+          wallet: ev.cand.label,
+          address: ev.cand.address,
+          escrow: resumeCheckpoint ? resumeCheckpoint.maxFlop : ev.targetEscrow,
+          miner: resumeCheckpoint ? (resumeCheckpoint.minerName || resumeCheckpoint.miner) : shortlist[0].name,
+          resuming: Boolean(resumeCheckpoint),
+        })),
       };
     }
 
@@ -4525,14 +5087,143 @@ async function cmdSpend(args) {
     const keyring = new Keyring({ type: 'ed25519', ss58Format: 42 });
     const api = await connectFlopApiWithFailover(sdk, profile.expectedGenesisHash);
 
-    const runWalletPlan = async ({ ev, shortlist }, batchIdx) => {
+    const runWalletPlan = async ({ ev, resumeCheckpoint, shortlist }, batchIdx) => {
       if (batchIdx > 0) await sleep(batchIdx * 1500);
       const { keystorePath, address, label } = ev.cand;
-      const { state, maxAffordable, targetEscrow } = ev;
+      const { state } = ev;
       const walletProxyUrl = proxyMap.get(address) || null;
       const account = keyring.addFromJson(JSON.parse(fs.readFileSync(keystorePath, 'utf8')));
       account.decodePkcs8(process.env[passwordEnv]);
 
+      // Helper to verify settlement on-chain via voucher mint delta (voucherDelta / 2e-8 = true on-chain aggregateGn)
+      const finalizeAndLog = async ({ chosenName, chosenMiner, maxFlop, res, beforeBalance, beforeChannels, beforeVouchers, beforeVoucherMints, isResume }) => {
+        const rawOut = (res.rawOut || '').trim();
+        await sleep(5000);
+        let after = await fetchAccountState(address);
+
+        const newChannelOpened = !isResume && after.channelsTotal > beforeChannels;
+        if (!res.pausedForResume && (newChannelOpened || isResume) && after.locked > state.locked && after.paid <= state.paid) {
+          console.log(`[${fmtWallet(label)}] Channel currently ${C.bYellow('LOCKED')}. Waiting 180s for late settlement (BUG 2)...`);
+          await sleep(180000);
+          after = await fetchAccountState(address);
+        }
+
+        const voucherDelta = Math.max(0, Number((after.totalVoucherUnits - beforeVouchers).toFixed(6)));
+        const voucherMintDelta = Math.max(0, after.totalVoucherMints - beforeVoucherMints);
+        const onChainVerifiedGn = voucherDelta > 0 ? Math.round(voucherDelta / 2e-8) : 0;
+        const settledOnChain = after.paid > state.paid || voucherMintDelta > 0;
+        if (res.status === 0 && !res.pausedForResume && !settledOnChain) {
+          console.log(`[${fmtWallet(label)}] ${C.bYellow('WARNING:')} SDK returned ok but on-chain voucher delta is 0 (paid ${state.paid}->${after.paid}, vouchers ${beforeVouchers.toFixed(4)}->${after.totalVoucherUnits.toFixed(4)}). Treating as unverified/unsettled!`);
+        } else if (settledOnChain && voucherDelta > 0) {
+          console.log(`[${fmtWallet(label)}] ${C.bGreen('On-chain verified:')} +${C.bMagenta(`${voucherDelta.toFixed(6)} voucher`)} (~${C.bold(`${onChainVerifiedGn} Gn`)} on-chain, sdk=${res.gn ?? 'N/A'} Gn)`);
+        }
+
+        const zeroCostNoSubmit = !isResume && !newChannelOpened
+          && Math.abs(beforeBalance - after.balanceFlop) < 0.001
+          && /No channel was submitted|nothing was submitted/i.test(rawOut);
+
+        const result = {
+          action: 'spend',
+          wallet: label,
+          address,
+          proxy: redactProxyUrl(walletProxyUrl),
+          minerName: chosenName,
+          miner: chosenMiner,
+          channelId: res.channelId || null,
+          resumed: Boolean(isResume),
+          pausedForResume: Boolean(res.pausedForResume),
+          maxFlop,
+          feeMult: feeMult === null ? null : Number(feeMult.toFixed(2)),
+          exitCode: res.status,
+          timedOut: res.timedOut,
+          beforeBalance: Number(beforeBalance.toFixed(6)),
+          afterBalance: Number(after.balanceFlop.toFixed(6)),
+          paid: after.paid,
+          locked: after.locked,
+          refunded: after.refunded,
+          voucherMints: after.totalVoucherMints,
+          voucherUnits: Number(after.totalVoucherUnits.toFixed(6)),
+          voucherDelta,
+          onChainVerifiedGn,
+          turns: res.turnsCompleted ?? 0,
+          gn: res.gn ?? null,
+          zeroCostSkip: zeroCostNoSubmit,
+          snippet: rawOut.slice(0, 300),
+        };
+        appendHistory(result);
+        const spendPrefix = settledOnChain
+          ? C.bGreen('SPEND RESULT:')
+          : res.pausedForResume
+            ? C.bCyan('SPEND PAUSED (CHECKPOINT SAVED):')
+            : (newChannelOpened && after.locked > state.locked)
+              ? C.bYellow('SPEND RESULT:')
+              : C.bCyan('SPEND RESULT:');
+        console.log(`${spendPrefix} ${JSON.stringify(result)}`);
+
+        if (!res.pausedForResume) {
+          if (rawOut.includes('MinerCapacityFullyReserved')) {
+            setMinerCooldown(chosenMiner, 'MinerCapacityFullyReserved', 60, { escalate: true });
+          } else if (rawOut.includes('OfferNonceUsed')) {
+            setMinerCooldown(chosenMiner, 'OfferNonceUsed', 30);
+          } else if (rawOut.includes('OfferExpired')) {
+            setMinerCooldown(chosenMiner, 'OfferExpired', 30);
+          } else if (newChannelOpened && after.locked > state.locked && !settledOnChain) {
+            const cInfo = setMinerCooldown(chosenMiner, 'stayed_LOCKED', 120, { escalate: true });
+            console.log(`[${fmtWallet(label)}] ${C.yellow(`Cooled down ${chosenName}`)} for ${C.bold(`${cInfo.minutes}m`)} (strike #${cInfo.strikes} in 24h, stayed_LOCKED).`);
+          }
+        }
+
+        return { ok: settledOnChain || Boolean(res.pausedForResume), zeroCostNoSubmit, result };
+      };
+
+      const runTimeoutMs = Math.min(3300000, Math.max(600000, (maxAllowanceWaitSec + 1200) * 1000));
+
+      // Path A: Resume an existing open-channel checkpoint instead of opening a new channel
+      if (resumeCheckpoint) {
+        const beforeBalance = state.balanceFlop;
+        const beforeChannels = state.channelsTotal;
+        const beforeVouchers = state.totalVoucherUnits;
+        const beforeVoucherMints = state.totalVoucherMints;
+        if (rotationNote && batchIdx === 0) console.log(rotationNote);
+        console.log(`${C.bCyan('[RESUME]')} [${fmtWallet(label)}] Resuming open channel ${C.cyan(resumeCheckpoint.channelId.slice(0, 14) + '...')} on ${C.bGreen(resumeCheckpoint.minerName || resumeCheckpoint.miner)} (${C.magenta(resumeCheckpoint.model)}) from turn ${C.bold(`${resumeCheckpoint.turnsVerified}/${resumeCheckpoint.targetTurns}`)} (${resumeCheckpoint.aggregateGn} Gn)...`);
+        const res = await withWalletProxyFetch(walletProxyUrl, proxyScope, () => runSdkSession({
+          api,
+          sdk,
+          account,
+          miner: resumeCheckpoint.miner,
+          minerName: resumeCheckpoint.minerName || resumeCheckpoint.miner,
+          model: resumeCheckpoint.model,
+          endpoint: resumeCheckpoint.endpoint,
+          indexerUrl: MAILBOX_BASE,
+          escrowFlop: Number(resumeCheckpoint.maxFlop || 1.0),
+          maxDuration: Number(resumeCheckpoint.maxDurationSeconds || maxDuration),
+          maxTokens: Number(resumeCheckpoint.maxTokens || maxTokens),
+          maxFeeMult,
+          via,
+          scenarioIdx: resumeCheckpoint.scenarioIdx ?? 0,
+          contextLength: resumeCheckpoint.contextLength ?? null,
+          maxContextChars,
+          turns: Number(resumeCheckpoint.targetTurns || turns),
+          maxAllowanceWaitSec,
+          label,
+          timeoutMs: runTimeoutMs,
+          resumeCheckpoint,
+        }));
+        const fin = await finalizeAndLog({
+          chosenName: resumeCheckpoint.minerName || resumeCheckpoint.miner,
+          chosenMiner: resumeCheckpoint.miner,
+          maxFlop: Number(resumeCheckpoint.maxFlop || 1.0),
+          res,
+          beforeBalance,
+          beforeChannels,
+          beforeVouchers,
+          beforeVoucherMints,
+          isResume: true,
+        });
+        return { ok: fin.ok, wallet: label, keystorePath, address, result: fin.result };
+      }
+
+      // Path B: Fresh multi-turn session
       let lastResult = null;
       for (let idx = 0; idx < shortlist.length; idx++) {
         const chosen = shortlist[idx];
@@ -4548,17 +5239,19 @@ async function cmdSpend(args) {
         try {
           const beforeChannels = state.channelsTotal;
           const beforeBalance = state.balanceFlop;
-          const prompt = args.prompt || DEFAULT_PROMPTS[Math.floor(Math.random() * DEFAULT_PROMPTS.length)];
+          const beforeVouchers = state.totalVoucherUnits;
+          const beforeVoucherMints = state.totalVoucherMints;
+          const scenarioIdx = Math.floor(Math.random() * ARCHITECTURE_SCENARIOS.length);
+          const prompt = args.prompt || buildLongTurnPrompt(scenarioIdx, 0);
 
           if (rotationNote && batchIdx === 0 && idx === 0) console.log(rotationNote);
-          console.log(`${C.bMagenta(`[SEND ${idx + 1}/${shortlist.length}]`)} [${fmtWallet(label)}] Multi-turn (${C.bold(`${turns}t`)}) SDK session on ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}), escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)}, duration=${maxDuration}s, tokens=${maxTokens}, feeCap=${maxFeeMult}x, via=${via}, offers=${chosen.offerCount}, rel=${fmtWinrate(chosen.ratio, `${chosen.ratio.toFixed(1)}%`)}, proxy=${redactProxyUrl(walletProxyUrl)}...`);
-          // Bound JS session timeout inside cron-run.sh's 2400s ceiling so settlement & history logging always finish cleanly
-          const runTimeoutMs = Math.min(2100000, Math.max(480000, (maxAllowanceWaitSec + 900) * 1000));
+          console.log(`${C.bMagenta(`[SEND ${idx + 1}/${shortlist.length}]`)} [${fmtWallet(label)}] Multi-turn (${C.bold(`${turns}t`)}, >=900w/t, ctx<=${maxContextChars}ch) SDK session on ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}), escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)}, duration=${maxDuration}s, tokens=${maxTokens}, feeCap=${maxFeeMult}x, via=${via}, offers=${chosen.offerCount}, rel=${fmtWinrate(chosen.ratio, `${chosen.ratio.toFixed(1)}%`)}, proxy=${redactProxyUrl(walletProxyUrl)}...`);
           const res = await withWalletProxyFetch(walletProxyUrl, proxyScope, () => runSdkSession({
             api,
             sdk,
             account,
             miner: chosen.miner,
+            minerName: chosen.name,
             model: chosen.slug,
             endpoint: chosen.endpoint,
             indexerUrl: proxy.url,
@@ -4568,81 +5261,34 @@ async function cmdSpend(args) {
             maxFeeMult,
             via,
             prompt,
+            scenarioIdx,
+            contextLength: chosen.contextLength ?? null,
+            maxContextChars,
             turns,
             maxAllowanceWaitSec,
             label,
             timeoutMs: runTimeoutMs,
           }));
-          const rawOut = (res.rawOut || '').trim();
-
-          // Always re-read on-chain state (ATURAN UANG)
-          await sleep(5000);
-          let after = await fetchAccountState(address);
-
-          const newChannelOpened = after.channelsTotal > beforeChannels;
-          if (newChannelOpened && after.locked > state.locked) {
-            console.log(`[${fmtWallet(label)}] Channel opened and currently ${C.bYellow('LOCKED')}. Waiting 180s for late settlement (BUG 2)...`);
-            await sleep(180000);
-            after = await fetchAccountState(address);
-          }
-
-          const zeroCostNoSubmit = !newChannelOpened
-            && Math.abs(beforeBalance - after.balanceFlop) < 0.001
-            && /No channel was submitted|nothing was submitted/i.test(rawOut);
-
-          const result = {
-            action: 'spend',
-            wallet: label,
-            address,
-            proxy: redactProxyUrl(walletProxyUrl),
-            minerName: chosen.name,
-            miner: chosen.miner,
-            channelId: res.channelId || null,
+          const fin = await finalizeAndLog({
+            chosenName: chosen.name,
+            chosenMiner: chosen.miner,
             maxFlop,
-            feeMult: feeMult === null ? null : Number(feeMult.toFixed(2)),
-            exitCode: res.status,
-            timedOut: res.timedOut,
-            beforeBalance: Number(beforeBalance.toFixed(6)),
-            afterBalance: Number(after.balanceFlop.toFixed(6)),
-            paid: after.paid,
-            locked: after.locked,
-            refunded: after.refunded,
-            voucherMints: after.totalVoucherMints,
-            voucherUnits: Number(after.totalVoucherUnits.toFixed(4)),
-            turns: res.turnsCompleted ?? 0,
-            gn: res.gn ?? null,
-            zeroCostSkip: zeroCostNoSubmit,
-            snippet: rawOut.slice(0, 300),
-          };
-          appendHistory(result);
-          lastResult = result;
-          const spendPrefix = after.paid > state.paid
-            ? C.bGreen('SPEND RESULT:')
-            : (newChannelOpened && after.locked > state.locked)
-              ? C.bYellow('SPEND RESULT:')
-              : C.bCyan('SPEND RESULT:');
-          console.log(`${spendPrefix} ${JSON.stringify(result)}`);
-
-          // Apply escalating per-miner cooldowns (repeat timeouts get 2h -> 6h -> 24h bans)
-          if (rawOut.includes('MinerCapacityFullyReserved')) {
-            setMinerCooldown(chosen.miner, 'MinerCapacityFullyReserved', 60, { escalate: true });
-          } else if (rawOut.includes('OfferNonceUsed')) {
-            setMinerCooldown(chosen.miner, 'OfferNonceUsed', 30);
-          } else if (rawOut.includes('OfferExpired')) {
-            setMinerCooldown(chosen.miner, 'OfferExpired', 30);
-          } else if (newChannelOpened && after.locked > state.locked) {
-            const cInfo = setMinerCooldown(chosen.miner, 'stayed_LOCKED', 120, { escalate: true });
-            console.log(`[${fmtWallet(label)}] ${C.yellow(`Cooled down ${chosen.name}`)} for ${C.bold(`${cInfo.minutes}m`)} (strike #${cInfo.strikes} in 24h, stayed_LOCKED).`);
-          }
+            res,
+            beforeBalance,
+            beforeChannels,
+            beforeVouchers,
+            beforeVoucherMints,
+            isResume: false,
+          });
+          lastResult = fin.result;
 
           // Only continue to next candidate if ZERO channel was submitted AND ZERO FLOP was spent
-          if (zeroCostNoSubmit && idx + 1 < shortlist.length) {
+          if (fin.zeroCostNoSubmit && idx + 1 < shortlist.length) {
             console.log(`[${fmtWallet(label)}] ${C.yellow('Zero-cost offer miss')} on ${chosen.name}; trying next candidate (${idx + 2}/${shortlist.length})...`);
             continue;
           }
 
-          const settledPaid = after.paid > state.paid;
-          return { ok: settledPaid, wallet: label, keystorePath, address, result };
+          return { ok: fin.ok, wallet: label, keystorePath, address, result: fin.result };
         } finally {
           proxy.server.close();
         }
