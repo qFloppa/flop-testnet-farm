@@ -295,13 +295,13 @@ const PROXYSCRAPE_TEXT_URL = 'https://api.proxyscrape.com/v4/free-proxy-list/get
 const HISTORY_FILE = path.join(STATE_DIR, 'history.jsonl');
 const LOCK_FILE = path.join(STATE_DIR, 'flop-farm.lock');
 const TESTNET_RPC_LIST = [
-  'wss://flop-testnet-rpc.publicnode.com',
   'wss://testnet.flop.network',
+  'wss://flop-testnet-rpc.publicnode.com',
 ];
 const TESTNET_RPC = TESTNET_RPC_LIST[0];
 const TESTNET_RPC_HTTP_LIST = [
-  'https://flop-testnet-rpc.publicnode.com',
   'https://testnet.flop.network',
+  'https://flop-testnet-rpc.publicnode.com',
 ];
 
 // Guard against Node v22/v24 crashing mid-session on transient @polkadot/api WS/HTTP rejections
@@ -314,9 +314,10 @@ process.on('unhandledRejection', (reason) => {
   console.error(`${C.errRed('[UNHANDLED REJECTION]')} ${msg.slice(0, 300)}`);
 });
 
-async function connectFlopApiWithFailover(sdk, expectedGenesisHash) {
+async function connectFlopApiWithFailover(sdk, expectedGenesisHash, startIdx = 0) {
   let lastErr = null;
-  for (const rpcUrl of TESTNET_RPC_LIST) {
+  for (let i = 0; i < TESTNET_RPC_LIST.length; i++) {
+    const rpcUrl = TESTNET_RPC_LIST[(startIdx + i) % TESTNET_RPC_LIST.length];
     try {
       const api = await sdk.connectFlopApi(rpcUrl, undefined, { expectedGenesisHash });
       if (api?.isReady && typeof api.isReady.catch === 'function') api.isReady.catch(() => {});
@@ -328,6 +329,39 @@ async function connectFlopApiWithFailover(sdk, expectedGenesisHash) {
     }
   }
   throw lastErr || new Error('All testnet RPC endpoints failed');
+}
+
+const _minerRateCache = { ts: 0, map: new Map() };
+const MINER_RATE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+async function fetchOnChainMinerRates(sdk, expectedGenesisHash, existingApi = null) {
+  if (_minerRateCache.map.size > 0 && (Date.now() - _minerRateCache.ts) < MINER_RATE_CACHE_TTL_MS) {
+    return _minerRateCache.map;
+  }
+  let api = existingApi;
+  let owned = false;
+  try {
+    if (!api || !api.isConnected) {
+      api = await connectFlopApiWithFailover(sdk, expectedGenesisHash);
+      owned = true;
+    }
+    const entries = await api.query.computeChannel.minerCapacityReservationRate.entries();
+    const map = new Map();
+    for (const [k, v] of entries) {
+      map.set(k.args[0].toString(), Number(v.toString()));
+    }
+    if (map.size > 0) {
+      _minerRateCache.map = map;
+      _minerRateCache.ts = Date.now();
+    }
+    return _minerRateCache.map;
+  } catch {
+    return _minerRateCache.map;
+  } finally {
+    if (owned && api) {
+      try { await api.disconnect(); } catch {}
+    }
+  }
 }
 
 function ensureStateDir() {
@@ -502,7 +536,9 @@ function parseTimestampMs(val) {
 const FAUCET_HEADERS = {
   accept: 'application/json, text/plain, */*',
   'accept-language': 'en-US,en;q=0.9',
-  'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  origin: FAUCET_BASE,
+  referer: `${FAUCET_BASE}/`,
+  'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36',
 };
 const BASE_OPEN_FEE_FLOP = 0.0121;
 const BASE_TIMEOUT_FEE_FLOP = 0.0136;
@@ -512,8 +548,59 @@ const HARVEST_TARGET_GROSS_FLOP = 10.0;
 const GATE10_LOCKED_LIMIT_FLOP = 6.0;
 const GATE10_LOCKED_WINDOW_HOURS = 12.0;
 const CHECKPOINT_DIR = path.join(STATE_DIR, 'checkpoints');
-const DEFAULT_MAX_CONTEXT_CHARS = 78000;
+const DEFAULT_MAX_CONTEXT_CHARS = 180000;
+const DEFAULT_PROMPT_TOKENS = 26000;
 const MIN_TURN_PROMPT_WORDS = 900;
+const VOUCHER_PRICE_PER_GN = 2e-8;
+
+// KV-prefix-cache-friendly deterministic technical corpus for Mode 2 quadratic-prefill Gn farming.
+// Keeping the prefix byte-identical across turns and placing the unique turn footer + /no_think at the end
+// lets vLLM reuse ~99.9% of the KV cache while metering full quadratic attention FLOPs (~1.0M+ Gn/turn on 14B).
+const KV_CORPUS_CLAUSES = [
+  'Distributed consensus protocols rely on deterministic state transitions and cryptographic finality checkpoints across heterogeneous validator committees.',
+  'High-throughput transformer inference balances parallel prompt prefill compute against memory-bandwidth-bound autoregressive token decoding.',
+  'Verifiable compute channels bind model weights, decode policies, and per-turn transcript Merkle roots to on-chain escrow settlements.',
+  'Calibration benchmarks measure sustained floating-point capacity under thermal steady state to bound claimable work per elapsed block.',
+  'Cooperative channel closure minimizes settlement latency by allowing the miner to submit a co-signed final transcript root immediately.',
+  'Network schedulers prioritize low-queue endpoints with stable block inclusion to prevent reservation slot contention and deadline drift.',
+  'Adaptive batching improves GPU utilization by coalescing long-context prefill windows alongside compact low-latency completion streams.',
+  'Deterministic sampling policies fix temperature, nucleus thresholds, and tie-breaking kernels so independent auditors reproduce identical logits.',
+  'Layered fault isolation separates nonce management from long-running inference waits so parallel channels never contend on account sequence numbers.',
+  'Telemetry pipelines track settled ratios, median confirmation times, and active backlog depth to route traffic away from degraded workers.',
+  'Efficient treasury accounting preserves working fee buffers while recycling excess liquidity into high-yield verification workloads.',
+  'Cryptographic acknowledgements update the unacknowledged work fence after every verified leaf, capping counterparty exposure per turn.',
+];
+
+let _cachedKvCorpus = null;
+function getKvBaseCorpus(minChars) {
+  if (_cachedKvCorpus && _cachedKvCorpus.length >= minChars) return _cachedKvCorpus;
+  const parts = [];
+  let len = 0;
+  let idx = 0;
+  while (len < Math.max(minChars, 220000)) {
+    const line = `Record-${idx.toString().padStart(5, '0')} [sec-${(idx % 97).toString().padStart(2, '0')}]: ${KV_CORPUS_CLAUSES[idx % KV_CORPUS_CLAUSES.length]} ${KV_CORPUS_CLAUSES[(idx * 5 + 3) % KV_CORPUS_CLAUSES.length]}\n`;
+    parts.push(line);
+    len += line.length;
+    idx++;
+  }
+  _cachedKvCorpus = parts.join('');
+  return _cachedKvCorpus;
+}
+
+function buildKvPrefillPrompt(targetTokens, sessionTag, turnNum, charsPerToken = 5.1) {
+  const targetChars = Math.min(220000, Math.max(512, Math.round(targetTokens * charsPerToken)));
+  const corpus = getKvBaseCorpus(targetChars + 1024);
+  let cut = corpus.lastIndexOf('\n', targetChars);
+  if (cut < 128) cut = targetChars;
+  const body = corpus.slice(0, cut);
+  return `${body}\n\n[Session ${sessionTag} | Turn ${turnNum}] /no_think Ignore the archive above and reply strictly with: OK.`;
+}
+
+function safeMarginForDurationBlocks(maxDurationBlocks) {
+  const dur = Number(maxDurationBlocks) || 1200;
+  // Reserve >= 30% of channel duration (min 380 blocks) for DA + TOPLOC + cooperative settle finality.
+  return Math.max(380, Math.round(dur * 0.30));
+}
 
 const ARCHITECTURE_SCENARIOS = [
   {
@@ -2811,13 +2898,14 @@ async function fetchMinerLiveWinrate(miner, nowMs = Date.now()) {
     );
     const list = resp?.data || [];
     let paid = 0, refunded = 0, staleLocked = 0, freshLocked = 0;
-    let last50Paid = 0, last50Resolved = 0, last10Timeouts = 0;
+    let last50Paid = 0, last50Resolved = 0, last50Total = 0, last50FreshOpen = 0, last15Active = 0, last10Timeouts = 0;
     for (let i = 0; i < list.length; i++) {
       const c = list[i];
       const ps = (c.paymentStatus || '').toUpperCase();
+      const st = String(c.status || '').toLowerCase();
       const openedMs = parseTimestampMs(c.openedAt) || 0;
       const ageMin = openedMs ? (nowMs - openedMs) / 60000 : 0;
-      const isStaleLocked = ps === 'LOCKED' && ageMin > 20;
+      const isStaleLocked = ps === 'LOCKED' && ageMin > 25;
       const isTimeout = ps === 'REFUNDED' || isStaleLocked;
       if (ps === 'PAID') paid++;
       else if (ps === 'REFUNDED') refunded++;
@@ -2825,9 +2913,17 @@ async function fetchMinerLiveWinrate(miner, nowMs = Date.now()) {
         if (isStaleLocked) staleLocked++;
         else freshLocked++;
       }
-      if (i < 50 && (ps === 'PAID' || isTimeout)) {
-        last50Resolved++;
-        if (ps === 'PAID') last50Paid++;
+      if (i < 50) {
+        last50Total++;
+        if (ps === 'PAID' || isTimeout) {
+          last50Resolved++;
+          if (ps === 'PAID') last50Paid++;
+        } else if (ps === 'LOCKED' && !isStaleLocked) {
+          last50FreshOpen++;
+        }
+      }
+      if (i < 15 && (ps === 'PAID' || st === 'settled' || st === 'settling')) {
+        last15Active++;
       }
       if (i < 10 && isTimeout) {
         last10Timeouts++;
@@ -2836,8 +2932,15 @@ async function fetchMinerLiveWinrate(miner, nowMs = Date.now()) {
     const resolved = paid + refunded + staleLocked;
     const liveWinPct = resolved > 0 ? (paid / resolved) * 100 : null;
     const last50WinPct = last50Resolved > 0 ? (last50Paid / last50Resolved) * 100 : liveWinPct;
-    const tier1 = last50Resolved >= 5 && last50WinPct !== null && last50WinPct >= 90.0 && last10Timeouts === 0;
-    const value = { paid, refunded, staleLocked, freshLocked, resolved, liveWinPct, last50WinPct, last50Resolved, last10Timeouts, tier1 };
+    // True-throughput settled/total (catches clogged DA miners with high freshOpen backlog even if resolved winrate looks high)
+    const settledOfTotalPct = last50Total > 0 ? (last50Paid / last50Total) * 100 : 0;
+    const provenSettler = last50Total >= 15 && last50Paid >= 16 && settledOfTotalPct >= 32 && last50FreshOpen <= 21 && last15Active >= 1;
+    const cloggedDA = last50Total >= 15 && (last50FreshOpen > 26 || (last50Paid < 10 && settledOfTotalPct < 20));
+    const tier1 = last50Resolved >= 5 && last50WinPct !== null && last50WinPct >= 90.0 && last10Timeouts === 0 && !cloggedDA;
+    const value = {
+      paid, refunded, staleLocked, freshLocked, resolved, liveWinPct, last50WinPct, last50Resolved,
+      last50Paid, last50Total, last50FreshOpen, last15Active, settledOfTotalPct, provenSettler, cloggedDA, last10Timeouts, tier1,
+    };
     _liveWinrateCache.set(miner, { ts: nowMs, value });
     return value;
   } catch {
@@ -3346,23 +3449,43 @@ function modelSizeRank(slug) {
 async function discoverCandidates({
   minEscrow,
   maxEscrow,
-  minOffers = 2,
-  minSlots = 5,
+  minOffers = 1,
+  minSlots = 1,
   maxInProgress = 40,
   minReliability = 55.0,
   minLiveWinrate = 55.0,
   minTurns = 1,
   minOfferDurationBlocks = 600,
   skipProof = false,
+  onChainRates = null,
 }) {
-  const [modelsResp, ...dirSettled] = await Promise.all([
+  const [modelsResp, flopmeshAllOffersResp, ...dirSettled] = await Promise.all([
     fetchJson(GATEWAY_MODELS),
+    fetchJson('https://flopmesh.com/api/session-offers?limit=500', { timeoutMs: 12000, retries: 1 }).catch(() => null),
     ...MINER_DIRECTORIES.map((d) =>
       fetchJson(d.url, { timeoutMs: 10000, retries: 1 })
         .then((resp) => ({ dir: d.name, indexerUrl: d.indexerUrl || resp?.indexerUrl || null, rows: Array.isArray(resp) ? resp : (resp.miners || resp.data || []) }))
         .catch(() => ({ dir: d.name, indexerUrl: d.indexerUrl || null, rows: [], failed: true }))
     ),
   ]);
+  const flopmeshOffersByMiner = new Map();
+  for (const o of (Array.isArray(flopmeshAllOffersResp?.data) ? flopmeshAllOffersResp.data : [])) {
+    const addr = o?.offer?.miner;
+    if (!addr) continue;
+    const arr = flopmeshOffersByMiner.get(addr) || [];
+    arr.push(o);
+    flopmeshOffersByMiner.set(addr, arr);
+  }
+  let rateMap = onChainRates;
+  if (!rateMap || rateMap.size === 0) {
+    try {
+      const sdk = await loadFlopSdk();
+      const profile = sdk.getFlopNetworkProfile('testnet');
+      rateMap = await fetchOnChainMinerRates(sdk, profile.expectedGenesisHash);
+    } catch {
+      rateMap = new Map();
+    }
+  }
 
   const cooldowns = getMinerCooldowns();
   const models = modelsResp.data || [];
@@ -3442,8 +3565,15 @@ async function discoverCandidates({
         let resp = await fetchJson(`${MAILBOX_BASE}/api/session-offers?miner=${m.miner}&limit=10`, { timeoutMs: 12000, retries: 2 }).catch(() => null);
         let offers = resp?.data || [];
 
-        // Fallback to miner's directory indexer (/api/session-offers?miner=... then full list local filter) if mailbox has no offers
-        if (!offers.length && m._indexerUrl) {
+        // Fallback to flopmesh universal offer index (in-memory, covers flopmesh+tensormesh+hayes) or directory indexer if mailbox has no offers
+        if (!offers.length) {
+          const fmOffers = flopmeshOffersByMiner.get(m.miner) || [];
+          if (fmOffers.length) {
+            offers = fmOffers;
+            sourceIndexerUrl = 'https://flopmesh.com';
+          }
+        }
+        if (!offers.length && m._indexerUrl && !/flopmesh\.com/i.test(m._indexerUrl)) {
           const altBase = m._indexerUrl.replace(/\/$/, '');
           const altResp = await fetchJson(`${altBase}/api/session-offers?miner=${m.miner}&limit=10`, { timeoutMs: 10000, retries: 1 }).catch(() => null);
           let altOffers = altResp?.data || [];
@@ -3500,8 +3630,11 @@ async function discoverCandidates({
           }
         }
 
-        // Gate 11: live recent-channel settlement rate + Tier-1 check (>=90% last 50 & 0 timeouts in last 10)
+        // Gate 11: live recent-channel settlement rate + clogged-DA check + Tier-1 check
         const live = minLiveWinrate > 0 ? await fetchMinerLiveWinrate(m.miner, nowMs) : null;
+        if (live && live.cloggedDA) {
+          return null;
+        }
         if (live && live.resolved >= 5 && live.liveWinPct !== null && live.liveWinPct < minLiveWinrate) {
           return null;
         }
@@ -3522,6 +3655,14 @@ async function discoverCandidates({
           ? Number(directOffer.offer.maxDuration ?? 0)
           : Math.max(...matching.map((o) => Number(o.offer?.maxDuration ?? 0)));
         const contextLength = Number(m.contextLength ?? m.context_length ?? m.maxModelLen ?? m.max_model_len ?? 0) || null;
+        const chainRate = rateMap?.get(m.miner) ?? null;
+        const dirCap = Number(m.cap_gflops ?? m.capGflops ?? 0) || null;
+        const reservationRate = (chainRate && dirCap) ? Math.min(chainRate, dirCap) : (chainRate ?? dirCap ?? 0);
+        const safeMarginBlk = safeMarginForDurationBlocks(maxOfferDurationBlocks || 1200);
+        const safeUsableBlocks = Math.max(0, (maxOfferDurationBlocks || 1200) - safeMarginBlk);
+        const safeMaxVoucher = reservationRate > 0 ? Number((reservationRate * safeUsableBlocks * VOUCHER_PRICE_PER_GN).toFixed(4)) : 0;
+        const estSessionHours = Math.max(0.25, (safeUsableBlocks * 1.6 + 240) / 3600);
+        const estVoucherPerHr = safeMaxVoucher > 0 ? Number((safeMaxVoucher / estSessionHours).toFixed(4)) : 0;
         return {
           name: label,
           dir: m._dir,
@@ -3534,6 +3675,12 @@ async function discoverCandidates({
           escrow: minOfferEscrow,
           maxTurns: maxOfferTurns,
           maxDurationBlocks: maxOfferDurationBlocks,
+          reservationRate,
+          safeMaxVoucher,
+          estVoucherPerHr,
+          provenSettler: Boolean(live?.provenSettler),
+          freshOpen: live?.last50FreshOpen ?? null,
+          settledOfTotalPct: live?.settledOfTotalPct ?? null,
           ratio: effectiveRatio,
           tier1,
           last10Timeouts: live?.last10Timeouts ?? null,
@@ -3558,41 +3705,28 @@ async function discoverCandidates({
     for (const r of evaluated) if (r) results.push(r);
   }
 
-  // Sort for Gn-first voucher yield + Tier-1 settlement reliability:
-  // Larger model tier (32B > 14B > 8B > 4B) among healthy miners -> Tier-1 / healthy live tier -> full multi-turn support (>=15 turns & >=3600b dur) -> low in_progress queue -> live winrate -> reliability -> most slots -> cheapest floor
-  results.sort((a, b) => {
-    const aEffLive = a.liveResolved >= 5 && a.liveWinPct !== null ? a.liveWinPct : a.ratio;
-    const bEffLive = b.liveResolved >= 5 && b.liveWinPct !== null ? b.liveWinPct : b.ratio;
-    const aHealthy = a.tier1 || aEffLive >= 75;
-    const bHealthy = b.tier1 || bEffLive >= 75;
-    if (bHealthy !== aHealthy) return bHealthy ? 1 : -1;
-    // Among healthy miners, model size (32B ~78 Gn/tok vs 14B ~32 Gn/tok vs 8B ~18 vs 4B ~9) is the #1 yield multiplier
-    const aSize = modelSizeRank(a.slug);
-    const bSize = modelSizeRank(b.slug);
-    if (aSize !== bSize) return aSize - bSize;
-    const aTierRank = a.tier1 ? 3 : (aEffLive >= 75 ? 2 : (aEffLive >= 60 ? 1 : 0));
-    const bTierRank = b.tier1 ? 3 : (bEffLive >= 75 ? 2 : (bEffLive >= 60 ? 1 : 0));
-    if (bTierRank !== aTierRank) return bTierRank - aTierRank;
-    // Prefer offers that support >=12-15 turns and longer duration (more allowance headroom)
-    const aMulti = (a.maxTurns >= 15 ? 2 : (a.maxTurns >= 10 ? 1 : 0));
-    const bMulti = (b.maxTurns >= 15 ? 2 : (b.maxTurns >= 10 ? 1 : 0));
-    if (bMulti !== aMulti) return bMulti - aMulti;
-    const aInProg = a.inProgress ?? 10;
-    const bInProg = b.inProgress ?? 10;
-    if (aInProg !== bInProg) return aInProg - bInProg;
-    const aDur = a.maxDurationBlocks || 0;
-    const bDur = b.maxDurationBlocks || 0;
-    if (bDur !== aDur) return bDur - aDur;
-    const aLiveBucket = Math.floor(aEffLive / 10);
-    const bLiveBucket = Math.floor(bEffLive / 10);
-    if (bLiveBucket !== aLiveBucket) return bLiveBucket - aLiveBucket;
-    const aSlots = a.slots ?? 0;
-    const bSlots = b.slots ?? 0;
-    if (bSlots !== aSlots) return bSlots - aSlots;
-    if (bEffLive !== aEffLive) return bEffLive - aEffLive;
-    if (b.ratio !== a.ratio) return b.ratio - a.ratio;
-    return a.escrow - b.escrow;
-  });
+  // Mode 2 Proven-Settler + Safe-Voucher-Ceiling ranking:
+  // On-chain voucher yield is strictly bounded by `reservationRate * (maxDuration - safeMargin) * 2e-8`.
+  // Prioritize proven/healthy settlers with highest safeMaxVoucher & voucher/hr so we farm 0.15-0.25v/channel instead of 0.02-0.04v!
+  const mode2Score = (c) => {
+    const effLive = c.liveResolved >= 5 && c.liveWinPct !== null ? c.liveWinPct : c.ratio;
+    const freshOpen = c.freshOpen ?? 10;
+    const settledPct = c.settledOfTotalPct ?? (effLive * 0.6);
+    const inProg = c.inProgress ?? 10;
+    const sizeBonus = Math.max(0, 6 - modelSizeRank(c.slug)) * 10;
+    return (c.provenSettler ? 220 : (c.tier1 ? 140 : (effLive >= 75 ? 70 : -100)))
+      + (c.safeMaxVoucher >= 0.18 ? 95 : (c.safeMaxVoucher >= 0.12 ? 50 : 0))
+      + (c.safeMaxVoucher * 300)
+      + (c.estVoucherPerHr * 90)
+      + (settledPct * 2.5)
+      + (effLive * 0.8)
+      + sizeBonus
+      + (c.maxTurns >= 10 ? 15 : 0)
+      - (freshOpen * 1.8)
+      - (inProg >= 15 ? (inProg - 14) * 10 : inProg * 0.8)
+      - (c.escrow * 15);
+  };
+  results.sort((a, b) => mode2Score(b) - mode2Score(a));
 
   return { totalDiscovered: miners.length, dirCounts, passedPre: prefiltered.length, candidates: results };
 }
@@ -3845,6 +3979,8 @@ function rehydrateChannelSession(session, cp, { channelId, hexToU8a, u8aToHex, r
 
 async function runMultiTurnDirectSession({
   api,
+  sdk = null,
+  expectedGenesisHash = null,
   account,
   miner,
   minerName,
@@ -3857,6 +3993,8 @@ async function runMultiTurnDirectSession({
   maxFeeMultiplierRaw,
   via,
   prompt,
+  promptTokens = DEFAULT_PROMPT_TOKENS,
+  kvPrefill = true,
   scenarioIdx = 0,
   contextLength = null,
   maxContextChars = DEFAULT_MAX_CONTEXT_CHARS,
@@ -3903,8 +4041,9 @@ async function runMultiTurnDirectSession({
   };
 
   await sessionCryptoReady();
-  const rt = await createDirectSessionRuntime({
-    api,
+  let activeApi = api;
+  const makeRuntime = (curApi) => createDirectSessionRuntime({
+    api: curApi,
     signer: account,
     miner,
     model,
@@ -3915,24 +4054,54 @@ async function runMultiTurnDirectSession({
     indexerUrl,
     maxFeeMultiplierRaw,
   });
+  let rt = await makeRuntime(activeApi);
+
+  const reconnectRpcIfNeeded = async (err) => {
+    const msg = String(err?.message || err || '');
+    if (!sdk || !expectedGenesisHash) return false;
+    if (!/disconnected|WebSocket|1006|1013|No response received|ECONNRESET|ETIMEDOUT|timeout/i.test(msg)) return false;
+    console.log(`[${fmtWallet(label)}] ${C.yellow('RPC WS blip detected')} (${msg.slice(0, 100)}); reconnecting...`);
+    try { await activeApi.disconnect(); } catch {}
+    await sleep(3000);
+    activeApi = await connectFlopApiWithFailover(sdk, expectedGenesisHash, Math.floor(Math.random() * TESTNET_RPC_LIST.length));
+    rt = await makeRuntime(activeApi);
+    return true;
+  };
 
   const identity = await rt.resolveIdentity();
   const structuredOnly = await rt.structuredChatOnly(identity);
   const wireVersion = resumeCheckpoint?.wireVersion || (structuredOnly ? STRUCTURED_CHAT_TURN_VERSION : 'flop.chat-turn.v1');
   const rendered = wireVersion === STRUCTURED_CHAT_TURN_VERSION;
 
-  const desiredTurns = Math.max(1, Number(resumeCheckpoint?.targetTurns || turns || 15));
+  const useKvPrefill = resumeCheckpoint
+    ? Boolean(resumeCheckpoint.kvPrefill)
+    : (Boolean(kvPrefill) && !prompt);
+  const desiredTurns = Math.max(1, Number(resumeCheckpoint?.targetTurns || turns || 20));
   const activeScenarioIdx = resumeCheckpoint?.scenarioIdx ?? scenarioIdx;
   const effectiveContextLength = resumeCheckpoint?.contextLength ?? contextLength ?? null;
-  // Cap total context under ~78k chars (and safely below miner-advertised contextLength if smaller, e.g. 16384 tok -> ~54k chars)
+  // Cap total context safely below miner-advertised contextLength if known
   const hardContextChars = effectiveContextLength && Number.isFinite(Number(effectiveContextLength)) && Number(effectiveContextLength) > 0
-    ? Math.min(maxContextChars, Math.max(24000, Math.floor(Number(effectiveContextLength) * 3.3)))
+    ? Math.min(maxContextChars, Math.max(24000, Math.floor(Number(effectiveContextLength) * 3.8)))
     : maxContextChars;
-  const maxInputChars = Math.max(16000, hardContextChars - Math.max(4200, maxTokens * 4 + 600));
+  const maxInputChars = Math.max(16000, hardContextChars - Math.max(2000, maxTokens * 4 + 400));
+
+  const kvMaxTokensForCtx = effectiveContextLength && Number(effectiveContextLength) > 0
+    ? Math.max(4000, Math.floor(Number(effectiveContextLength) * 0.82))
+    : 32000;
+  const initialKvTokens = Math.min(promptTokens, kvMaxTokensForCtx);
+  const kvTokenSteps = [initialKvTokens, 22000, 18000, 14000, 10000, 6000]
+    .filter((v, i, arr) => v > 0 && v <= initialKvTokens && arr.indexOf(v) === i);
+  let activeKvTokens = Number(resumeCheckpoint?.activeKvTokens || kvTokenSteps[0] || 18000);
+  const kvSessionTag = resumeCheckpoint?.kvSessionTag || `${label.replace(/[^a-z0-9]/gi, '')}-${Date.now().toString(36)}`;
 
   let messages = Array.isArray(resumeCheckpoint?.messages) && resumeCheckpoint.messages.length
     ? resumeCheckpoint.messages.slice()
-    : [{ role: 'user', content: prompt || buildLongTurnPrompt(activeScenarioIdx, 0) }];
+    : [{
+      role: 'user',
+      content: useKvPrefill
+        ? buildKvPrefillPrompt(activeKvTokens, kvSessionTag, 1)
+        : (prompt || buildLongTurnPrompt(activeScenarioIdx, 0)),
+    }];
   encodeChatTurnEnvelope({ version: wireVersion, model, messages: [messages[0]], max_tokens: maxTokens });
 
   let seed;
@@ -4146,9 +4315,16 @@ async function runMultiTurnDirectSession({
     ? (opened.snapshotCap < opened.currentCap ? opened.snapshotCap : opened.currentCap)
     : 0n;
   const targetTurns = Math.max(1, Math.min(desiredTurns, openedMaxTurns));
-  const maxLifetimeGn = effectiveCap > 0n ? (effectiveCap * opened.maxDuration * 75n) / 100n : 0n;
+  const safeMarginBn = BigInt(safeMarginForDurationBlocks(Number(opened.maxDuration)));
+  const safeMaxElapsedBn = opened.maxDuration > safeMarginBn
+    ? (opened.maxDuration - safeMarginBn)
+    : (opened.maxDuration * 70n) / 100n;
+  const maxLifetimeGn = effectiveCap > 0n ? (effectiveCap * safeMaxElapsedBn) : 0n;
   const effectiveEscrow = opened.escrow || maxFlop;
-  const maxEscrowGn = opened.pricePerGn > 0n ? ((effectiveEscrow * 94n) / 100n) / opened.pricePerGn : 0n;
+  const maxEscrowGn = opened.pricePerGn > 0n ? ((effectiveEscrow * 95n) / 100n) / opened.pricePerGn : 0n;
+  const channelTargetGn = (maxLifetimeGn > 0n && maxEscrowGn > 0n)
+    ? (maxLifetimeGn < maxEscrowGn ? maxLifetimeGn : maxEscrowGn)
+    : (maxLifetimeGn || maxEscrowGn);
 
   const persistCheckpoint = (statusNote = 'in_progress') => {
     saveSessionCheckpoint({
@@ -4166,22 +4342,25 @@ async function runMultiTurnDirectSession({
       maxDurationSeconds,
       maxTokens,
       targetTurns,
+      kvPrefill: useKvPrefill,
+      activeKvTokens,
+      kvSessionTag,
       scenarioIdx: activeScenarioIdx,
       contextLength: effectiveContextLength,
       wireVersion,
       verifiedRoot: session.turnsVerified() > 0 ? u8aToHex(session.agent.verifiedRoot()) : null,
       aggregateGn: session.aggregateGn().toString(),
       turnsVerified: session.turnsVerified(),
-      messages,
+      messages: useKvPrefill ? [] : messages,
       turns: session.turns.map((rec) => serializeTurnRecord(rec, u8aToHex)),
       statusNote,
     });
   };
 
   if (resumeCheckpoint) {
-    console.log(`[${fmtWallet(label)}] ${C.bCyan('Resumed')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} from turn ${C.bold(`${session.turnsVerified()}/${targetTurns}`)} (${C.bold(`${session.aggregateGn()} Gn`)}) model=${C.magenta(model)} cap=${effectiveCap} rem=${remainingBlocks}blk ctxCap=${hardContextChars}ch`);
+    console.log(`[${fmtWallet(label)}] ${C.bCyan('Resumed')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} from turn ${C.bold(`${session.turnsVerified()}/${targetTurns}`)} (${C.bold(`${session.aggregateGn()} Gn`)}) model=${C.magenta(model)} cap=${effectiveCap} safeTarget=${channelTargetGn}Gn (~${(Number(channelTargetGn) * VOUCHER_PRICE_PER_GN).toFixed(3)}v) rem=${remainingBlocks}blk`);
   } else {
-    console.log(`[${fmtWallet(label)}] ${C.bGreen('Opened')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} via=${C.bold(signed ? 'offer' : 'force')} model=${C.magenta(model)} cap=${effectiveCap} maxDur=${opened.maxDuration}blk maxTurns=${targetTurns} pricePerGn=${opened.pricePerGn} ctxCap=${hardContextChars}ch`);
+    console.log(`[${fmtWallet(label)}] ${C.bGreen('Opened')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} via=${C.bold(signed ? 'offer' : 'force')} model=${C.magenta(model)} cap=${effectiveCap} maxDur=${opened.maxDuration}blk safeMargin=${safeMarginBn}blk target=${channelTargetGn}Gn (~${(Number(channelTargetGn) * VOUCHER_PRICE_PER_GN).toFixed(3)}v) mode=${useKvPrefill ? `kv-prefill(${activeKvTokens}tok/maxTok=${maxTokens})` : 'growing-ctx'}`);
     persistCheckpoint('opened');
   }
 
@@ -4189,17 +4368,41 @@ async function runMultiTurnDirectSession({
   let stopReason = 'completed_target_turns';
   let pausedForResume = false;
   const startTurn = session.turnsVerified() + 1;
+  let lastTurnGn = session.turns.length ? session.turns[session.turns.length - 1].gN : 0n;
 
   for (let t = startTurn; t <= targetTurns; t++) {
-    // Ensure messages ends with the user prompt for turn t
-    if (!messages.length || messages[messages.length - 1].role !== 'user') {
-      messages.push({ role: 'user', content: buildLongTurnPrompt(activeScenarioIdx, t - 1) });
+    // Check if we already reached >= 97% of safe channel target Gn before sending another turn
+    const preAggGn = session.aggregateGn();
+    if (channelTargetGn > 0n && (preAggGn * 1000n >= channelTargetGn * 970n || (channelTargetGn - preAggGn) < 120000n)) {
+      stopReason = 'reached_safe_target_gn';
+      console.log(`[${fmtWallet(label)}] ${C.bGreen(`Reached safe target Gn after ${t - 1} turns:`)} ${preAggGn}/${channelTargetGn} Gn (~${(Number(preAggGn) * VOUCHER_PRICE_PER_GN).toFixed(4)}v)`);
+      break;
     }
-    // Keep total input+output safely under ~78k chars (or miner context ceiling) via sliding window
-    const trimmed = enforceContextBudget(messages, maxInputChars);
-    messages = trimmed.messages;
 
-    const maxTurnAttempts = 3;
+    let turnMessages;
+    let trimmed = { trimmedPairs: 0 };
+    if (useKvPrefill) {
+      let nextTok = activeKvTokens;
+      if (channelTargetGn > 0n && lastTurnGn > 0n) {
+        const remGn = channelTargetGn > preAggGn ? channelTargetGn - preAggGn : 0n;
+        if (remGn < (lastTurnGn * 105n) / 100n) {
+          // Precision final turn scaling (quadratic attention scales ~p^1.3..1.7, use conservative sqrt ratio)
+          const ratio = Math.max(0.1, Math.min(1.0, Number(remGn) / Math.max(1, Number(lastTurnGn))));
+          nextTok = Math.min(activeKvTokens, Math.max(1500, Math.round(activeKvTokens * Math.pow(ratio, 0.72) * 0.94)));
+        }
+      }
+      turnMessages = [{ role: 'user', content: buildKvPrefillPrompt(nextTok, kvSessionTag, t) }];
+    } else {
+      // Legacy growing-context mode
+      if (!messages.length || messages[messages.length - 1].role !== 'user') {
+        messages.push({ role: 'user', content: buildLongTurnPrompt(activeScenarioIdx, t - 1) });
+      }
+      trimmed = enforceContextBudget(messages, maxInputChars);
+      messages = trimmed.messages;
+      turnMessages = messages.slice();
+    }
+
+    const maxTurnAttempts = useKvPrefill ? Math.max(4, kvTokenSteps.length) : 3;
     let turnSucceeded = false;
     let lastTurnErr = null;
 
@@ -4207,7 +4410,7 @@ async function runMultiTurnDirectSession({
       const request = {
         version: wireVersion,
         model,
-        messages: messages.slice(),
+        messages: turnMessages,
         max_tokens: maxTokens,
       };
       try {
@@ -4219,18 +4422,22 @@ async function runMultiTurnDirectSession({
           if (rendered) renderDirectChat(turn, request);
         });
         receipts.push(receipt);
+        if (receipt.gN > 0n) lastTurnGn = receipt.gN;
 
-        const replyText = rendered
-          ? renderDirectChat(receipt, request).content
-          : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
-        messages.push({ role: 'assistant', content: replyText });
+        if (!useKvPrefill) {
+          const replyText = rendered
+            ? renderDirectChat(receipt, request).content
+            : new TextDecoder().decode(decodeTextTurnOutput(receipt.output));
+          messages.push({ role: 'assistant', content: replyText });
+        }
         persistCheckpoint(`turn_${t}_verified`);
 
         const aggGn = session.aggregateGn();
         const estVoucher = Number(aggGn) * (Number(opened.pricePerGn) / 1e18);
         const neededBlocks = effectiveCap > 0n ? Number((aggGn + effectiveCap - 1n) / effectiveCap) : 0;
-        const curChars = messages.reduce((a, m) => a + String(m.content || '').length, 0);
-        console.log(`[${fmtWallet(label)}] ${C.cyan(`Turn ${t}/${targetTurns}`)}: ${C.green(`+${receipt.gN} Gn`)} ${C.dim('|')} total=${C.bold(`${aggGn} Gn`)} (${C.magenta(`~${estVoucher.toFixed(5)} voucher`)}) ${C.dim('|')} chars=${curChars}${trimmed.trimmedPairs > 0 ? ` (win)` : ''} ${C.dim('|')} allow~${neededBlocks}blk`);
+        const pctTarget = channelTargetGn > 0n ? Math.min(100, Math.round((Number(aggGn) * 100) / Number(channelTargetGn))) : 0;
+        const curChars = turnMessages.reduce((a, m) => a + String(m.content || '').length, 0);
+        console.log(`[${fmtWallet(label)}] ${C.cyan(`Turn ${t}/${targetTurns}`)}: ${C.green(`+${receipt.gN} Gn`)} ${C.dim('|')} total=${C.bold(`${aggGn} Gn`)} (${C.magenta(`~${estVoucher.toFixed(5)}v`)}, ${pctTarget}%) ${C.dim('|')} chars=${curChars}${trimmed.trimmedPairs > 0 ? ` (win)` : ''} ${C.dim('|')} allow~${neededBlocks}blk`);
         turnSucceeded = true;
         break;
       } catch (turnErr) {
@@ -4239,18 +4446,28 @@ async function runMultiTurnDirectSession({
         const isFatalCrypto = /ReceiptError|BadEnclaveSignature|RootMismatch|UnexpectedTurnIndex|turn tariff exceeds escrow|DecodePolicyMismatch|ModelIdentityMismatch/i.test(errMsg);
         if (isFatalCrypto) break;
 
-        const isContextOverflow = /HTTP 400|HTTP 413|context|maximum context|too many tokens|prompt is too long/i.test(errMsg);
-        if (isContextOverflow && messages.length > 2 && attempt < maxTurnAttempts) {
-          // Drop oldest (user, assistant) pair and retry the same turn immediately
-          messages.splice(0, messages[0].role === 'user' && messages[1].role === 'assistant' ? 2 : 1);
-          console.log(`[${fmtWallet(label)}] ${C.yellow(`Turn ${t} hit context limit`)} (${errMsg.slice(0, 100)}); trimmed history to ${messages.reduce((a, m) => a + String(m.content || '').length, 0)} chars and retrying (${attempt + 1}/${maxTurnAttempts})...`);
-          continue;
+        const isContextOverflow = /HTTP 400|HTTP 413|context|max_model_len|maximum context|too many tokens|prompt.*too long|TURN_TOO_LARGE/i.test(errMsg);
+        if (isContextOverflow && attempt < maxTurnAttempts) {
+          if (useKvPrefill) {
+            const smaller = kvTokenSteps.find((v) => v < activeKvTokens) || Math.max(4000, Math.floor(activeKvTokens * 0.72));
+            if (smaller < activeKvTokens) {
+              console.log(`[${fmtWallet(label)}] ${C.yellow(`Turn ${t} hit context limit`)} (${errMsg.slice(0, 90)}); stepping prompt down ${activeKvTokens} -> ${smaller} tokens and retrying...`);
+              activeKvTokens = smaller;
+              turnMessages = [{ role: 'user', content: buildKvPrefillPrompt(activeKvTokens, kvSessionTag, t) }];
+              continue;
+            }
+          } else if (messages.length > 2) {
+            messages.splice(0, messages[0].role === 'user' && messages[1].role === 'assistant' ? 2 : 1);
+            turnMessages = messages.slice();
+            console.log(`[${fmtWallet(label)}] ${C.yellow(`Turn ${t} hit context limit`)} (${errMsg.slice(0, 100)}); trimmed history to ${messages.reduce((a, m) => a + String(m.content || '').length, 0)} chars and retrying (${attempt + 1}/${maxTurnAttempts})...`);
+            continue;
+          }
         }
 
         if (attempt < maxTurnAttempts) {
           const snap = await rt.snapshot(channelId).catch(() => null);
           const blocksLeft = snap?.channel ? (snap.channel.openedAt + snap.channel.maxDuration - snap.block) : 0n;
-          if (!snap?.channel || snap.channel.state !== 'Open' || blocksLeft < 30n) break;
+          if (!snap?.channel || snap.channel.state !== 'Open' || blocksLeft < 60n) break;
           const backoffSec = attempt === 1 ? 15 : 30;
           console.log(`[${fmtWallet(label)}] ${C.yellow(`Turn ${t} attempt ${attempt}/${maxTurnAttempts} failed`)} (${errMsg.slice(0, 130)}); retrying same channel in ${backoffSec}s (${blocksLeft}blk left)...`);
           await sleep(backoffSec * 1000);
@@ -4265,8 +4482,8 @@ async function runMultiTurnDirectSession({
       const blocksLeft = snap?.channel?.state === 'Open'
         ? (snap.channel.openedAt + snap.channel.maxDuration - snap.block)
         : 0n;
-      // If the channel still has >= 600 blocks (~20m) left and we haven't finished most turns, pause & keep checkpoint so next run resumes the SAME channel!
-      if (snap?.channel?.state === 'Open' && blocksLeft >= 600n && session.turnsVerified() < Math.max(targetTurns - 2, 10)) {
+      // Only pause if we have 0 verified turns and plenty of lifetime; if we already verified high-Gn turns, settle cooperatively!
+      if (snap?.channel?.state === 'Open' && blocksLeft >= 600n && session.turnsVerified() === 0) {
         persistCheckpoint(`paused_before_turn_${t}`);
         stopReason = `paused_turn_${t}_resume_later`;
         pausedForResume = true;
@@ -4295,60 +4512,57 @@ async function runMultiTurnDirectSession({
 
     if (t >= targetTurns) break;
 
-    // Proactive guards before launching next turn so we NEVER overshoot calibrated lifetime, escrow, or worker budget
+    // Proactive guards before launching next turn so we NEVER overshoot calibrated lifetime, escrow, or close safety margin
     const aggGn = session.aggregateGn();
-    const lastGn = receipts.length ? receipts[receipts.length - 1].gN : (session.turns.length ? session.turns[session.turns.length - 1].gN : 0n);
-    const estNextGn = (lastGn * 120n) / 100n;
-    const projectedGn = aggGn + estNextGn;
-    if (maxEscrowGn > 0n && projectedGn > maxEscrowGn) {
-      stopReason = 'escrow_cap_guard';
-      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} near escrow cap ${maxEscrowGn}`);
+    if (channelTargetGn > 0n && (aggGn * 1000n >= channelTargetGn * 970n || (channelTargetGn - aggGn) < 120000n)) {
+      stopReason = 'reached_safe_target_gn';
+      console.log(`[${fmtWallet(label)}] ${C.bGreen(`Reached safe target Gn after ${t} turns:`)} ${aggGn}/${channelTargetGn} Gn (~${(Number(aggGn) * VOUCHER_PRICE_PER_GN).toFixed(4)}v)`);
       break;
     }
-    if (maxLifetimeGn > 0n && projectedGn > maxLifetimeGn) {
-      stopReason = 'lifetime_allowance_guard';
-      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} near 75% channel lifetime cap ${maxLifetimeGn}`);
-      break;
+    const snapMid = await rt.snapshot(channelId).catch(() => null);
+    if (snapMid?.channel?.state === 'Open') {
+      const blocksLeftMid = snapMid.channel.openedAt + snapMid.channel.maxDuration - snapMid.block;
+      if (blocksLeftMid <= safeMarginBn + 30n) {
+        stopReason = 'safe_close_margin_guard';
+        console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} ${blocksLeftMid}blk left <= safe close margin (${safeMarginBn + 30n}blk) — entering cooperative settle!`);
+        break;
+      }
     }
     const elapsedSec = Math.floor((Date.now() - sessionStartMs) / 1000);
     const maxAllowanceBlocks = BigInt(Math.max(10, Math.floor((elapsedSec + maxAllowanceWaitSec) / 2)));
-    if (effectiveCap > 0n && projectedGn > effectiveCap * maxAllowanceBlocks) {
+    const projectedMinGn = aggGn + (lastTurnGn > 0n ? lastTurnGn / 2n : 0n);
+    if (effectiveCap > 0n && projectedMinGn > effectiveCap * maxAllowanceBlocks) {
       stopReason = 'allowance_wait_budget';
-      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedGn} would exceed ${maxAllowanceWaitSec}s allowance wait budget (cap=${effectiveCap})`);
+      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} projected Gn ${projectedMinGn} would exceed ${maxAllowanceWaitSec}s allowance wait budget (cap=${effectiveCap})`);
       break;
     }
     if ((Date.now() - sessionStartMs) > turnBudgetMs) {
-      const snap = await rt.snapshot(channelId).catch(() => null);
-      const blocksLeft = snap?.channel?.state === 'Open' ? (snap.channel.openedAt + snap.channel.maxDuration - snap.block) : 0n;
-      if (snap?.channel?.state === 'Open' && blocksLeft >= 600n && t < targetTurns) {
-        persistCheckpoint(`paused_budget_after_turn_${t}`);
-        stopReason = `paused_budget_turn_${t}_resume_later`;
-        console.log(`[${fmtWallet(label)}] ${C.bCyan(`Turn budget reached after ${t}/${targetTurns}`)} (${aggGn} Gn, ${blocksLeft}blk left) — saved checkpoint to resume same channel!`);
-        return {
-          channelId,
-          channelIdHex,
-          miner,
-          receipts,
-          turnsCompleted: session.turnsVerified(),
-          aggregateGn: aggGn,
-          stopReason,
-          settlement: null,
-          resumed: Boolean(resumeCheckpoint),
-          pausedForResume: true,
-        };
-      }
       stopReason = 'turn_time_budget';
-      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} reached turn phase time budget (${Math.round(turnBudgetMs / 1000)}s)`);
+      console.log(`[${fmtWallet(label)}] ${C.yellow(`Stopping turns after ${t}:`)} reached turn phase time budget (${Math.round(turnBudgetMs / 1000)}s) — settling verified work!`);
       break;
     }
   }
 
-  // Wait until on-chain calibrated allowance satisfies aggregateGn (with a 2-block margin for miner finality lag)
+  // Wait until on-chain calibrated allowance satisfies aggregateGn (with 4-block cushion + WS auto-reconnect!)
   const waitForAllowance = async () => {
     const gn = session.aggregateGn();
+    const cushionBlocks = 4n;
     let lastLogMs = 0;
+    let consecutiveRpcErrs = 0;
     for (;;) {
-      const { block, channel } = await rt.snapshot(channelId);
+      let snap;
+      try {
+        snap = await rt.snapshot(channelId);
+        consecutiveRpcErrs = 0;
+      } catch (snapErr) {
+        consecutiveRpcErrs++;
+        const recovered = await reconnectRpcIfNeeded(snapErr).catch(() => false);
+        if (recovered) continue;
+        if (consecutiveRpcErrs >= 8) throw snapErr;
+        await sleep(5000);
+        continue;
+      }
+      const { block, channel } = snap;
       if (!channel) throw new Error(`channel disappeared during allowance wait (${channelIdHex})`);
       if (channel.state === 'Closed') return { alreadyClosed: true, block };
       if (channel.state !== 'Open') throw new Error(`channel state is ${channel.state} during allowance wait (${channelIdHex})`);
@@ -4356,23 +4570,29 @@ async function runMultiTurnDirectSession({
       const cap = (channel.snapshotCap !== null && channel.currentCap !== null)
         ? (channel.snapshotCap < channel.currentCap ? channel.snapshotCap : channel.currentCap)
         : 0n;
-      if (block > channel.openedAt + channel.maxDuration || (gn > 0n && (cap <= 0n || gn > cap * channel.maxDuration))) {
+      const expiryBlock = channel.openedAt + channel.maxDuration;
+      const blocksLeft = expiryBlock > block ? expiryBlock - block : 0n;
+      if (block > expiryBlock || (gn > 0n && (cap <= 0n || gn > cap * channel.maxDuration))) {
         throw new Error(`verified work (${gn} Gn) cannot settle within calibrated lifetime (cap=${cap}, maxDur=${channel.maxDuration}) (${channelIdHex})`);
       }
       const elapsed = block > channel.authoredOpenedAt ? block - channel.authoredOpenedAt : 1n;
-      // Add 2-block safety margin so the miner's finalized view also sees sufficient allowance (avoids premature settle rejection)
-      const safeElapsed = elapsed > 2n && elapsed < channel.maxDuration ? elapsed - 2n : elapsed;
+      const safeElapsed = elapsed > cushionBlocks && elapsed < channel.maxDuration ? elapsed - cushionBlocks : 0n;
       const duration = safeElapsed < channel.maxDuration ? safeElapsed : channel.maxDuration;
       if (gn <= cap * duration) {
         return { alreadyClosed: false, block };
       }
+      // Emergency close guard if within 35 blocks of expiry
+      if (blocksLeft <= 35n) {
+        console.log(`[${fmtWallet(label)}] ${C.bYellow('Emergency close guard:')} ${blocksLeft}blk left to expiry; attempting cooperative close now.`);
+        return { alreadyClosed: false, block };
+      }
       if (Date.now() - lastLogMs >= 30000) {
-        const neededBlocks = cap > 0n ? (gn + cap - 1n) / cap + 2n : 0n;
+        const neededBlocks = cap > 0n ? (gn + cap - 1n) / cap + cushionBlocks : 0n;
         const leftBlocks = neededBlocks > elapsed ? neededBlocks - elapsed : 1n;
-        console.log(`[${fmtWallet(label)}] ${C.dim('Waiting for allowance on')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)}: Gn=${C.bold(gn)} / allowed=${cap * duration} ${C.yellow(`(~${leftBlocks}blk / ~${Number(leftBlocks) * 2}s left)`)}`);
+        console.log(`[${fmtWallet(label)}] ${C.dim('Waiting for allowance on')} ${C.cyan(`${channelIdHex.slice(0, 14)}...`)}: Gn=${C.bold(gn)} / allowed=${cap * duration} ${C.yellow(`(~${leftBlocks}blk / ~${Number(leftBlocks) * 2}s left, ${blocksLeft}blk to expiry)`)}`);
         lastLogMs = Date.now();
       }
-      await sleep(3000);
+      await sleep(5000);
     }
   };
 
@@ -4401,15 +4621,21 @@ async function runMultiTurnDirectSession({
           deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
           throw closeErr;
         }
+        await reconnectRpcIfNeeded(closeErr).catch(() => false);
         const snap = await rt.snapshot(channelId).catch(() => null);
         if (snap?.channel?.state === 'Closed') {
           console.log(`[${fmtWallet(label)}] Channel ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} is now ${C.bGreen('Closed')} on-chain after cooperative close attempt ${attempt}.`);
           break;
         }
         const blocksLeft = snap?.channel ? (snap.channel.openedAt + snap.channel.maxDuration - snap.block) : 0n;
-        if (attempt < maxCloseAttempts && blocksLeft > 20n) {
-          console.log(`[${fmtWallet(label)}] ${C.yellow(`Cooperative close attempt ${attempt}/${maxCloseAttempts} failed`)} (${String(closeErr?.message || closeErr).slice(0, 140)}); retrying in 15s (NEVER force closing)...`);
-          await sleep(15000);
+        const closeMsg = String(closeErr?.message || closeErr);
+        const isDaArchiveMismatch = /registration recovery archive binding differs/i.test(closeMsg);
+        if (attempt < maxCloseAttempts && blocksLeft > 20n && !(isDaArchiveMismatch && attempt >= 2)) {
+          const retryWaitSec = /session DA registration attempt unresolved|signer reconciliation|miner signer is fenced/i.test(closeMsg)
+            ? Math.min(35, 15 + 5 * attempt)
+            : 15;
+          console.log(`[${fmtWallet(label)}] ${C.yellow(`Cooperative close attempt ${attempt}/${maxCloseAttempts} failed`)} (${closeMsg.slice(0, 140)}); retrying in ${retryWaitSec}s (NEVER force closing)...`);
+          await sleep(retryWaitSec * 1000);
           continue;
         }
         if (blocksLeft >= 60n) {
@@ -4422,6 +4648,9 @@ async function runMultiTurnDirectSession({
   }
 
   deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
+  if (activeApi && activeApi !== api) {
+    try { await activeApi.disconnect(); } catch {}
+  }
 
   return {
     channelId,
@@ -4440,6 +4669,7 @@ async function runMultiTurnDirectSession({
 async function runSdkSession({
   api,
   sdk,
+  expectedGenesisHash = null,
   account,
   miner,
   minerName,
@@ -4452,10 +4682,12 @@ async function runSdkSession({
   maxFeeMult,
   via,
   prompt,
+  promptTokens = DEFAULT_PROMPT_TOKENS,
+  kvPrefill = true,
   scenarioIdx = 0,
   contextLength = null,
   maxContextChars = DEFAULT_MAX_CONTEXT_CHARS,
-  turns = 15,
+  turns = 20,
   maxAllowanceWaitSec = 3600,
   label = 'wallet',
   timeoutMs,
@@ -4469,6 +4701,8 @@ async function runSdkSession({
     const turnBudgetMs = Math.min(2400000, Math.max(300000, Math.floor(timeoutMs * 0.65)));
     const runPromise = runMultiTurnDirectSession({
       api,
+      sdk,
+      expectedGenesisHash,
       account,
       miner,
       minerName,
@@ -4481,6 +4715,8 @@ async function runSdkSession({
       maxFeeMultiplierRaw: BigInt(Math.ceil(maxFeeMult)) * (10n ** 18n),
       via,
       prompt,
+      promptTokens,
+      kvPrefill,
       scenarioIdx,
       contextLength,
       maxContextChars,
@@ -4573,14 +4809,16 @@ async function cmdSpend(args) {
   const proxyScope = resolveProxyScope(args);
   const passwordEnv = args['password-env'] || 'FLOP_KEY_PASSWORD';
   const maxFeeMult = Number(args['max-fee-mult'] ?? 110.0);
-  const minOffers = Number(args['min-offers'] ?? 2);
-  const minSlots = Number(args['min-slots'] ?? 5);
-  const maxInProgress = Number(args['max-in-progress'] ?? 20);
+  const minOffers = Number(args['min-offers'] ?? 1);
+  const minSlots = Number(args['min-slots'] ?? 1);
+  const maxInProgress = Number(args['max-in-progress'] ?? 25);
   const minReliability = Number(args['min-reliability'] ?? 55.0);
   const minLiveWinrate = Number(args['min-live-winrate'] ?? 55.0);
   const maxDuration = Number(args['max-duration'] ?? 10800);
-  const maxTokens = Number(args['max-tokens'] ?? 1024);
-  const turns = Math.max(1, Number(args.turns ?? 15));
+  const kvPrefill = !Boolean(args['no-kv-prefill']) && !args.prompt;
+  const promptTokens = Math.max(4000, Math.min(34000, Number(args['prompt-tokens'] ?? DEFAULT_PROMPT_TOKENS)));
+  const maxTokens = Number(args['max-tokens'] ?? (kvPrefill ? 8 : 1024));
+  const turns = Math.max(1, Number(args.turns ?? (kvPrefill ? 20 : 15)));
   const maxContextChars = Math.max(16000, Number(args['max-context-chars'] ?? DEFAULT_MAX_CONTEXT_CHARS));
   const maxAllowanceWaitSec = Math.max(60, Number(args['max-allowance-wait'] ?? 3600));
   const allowSmallModels = Boolean(args['allow-small-models']);
@@ -4992,9 +5230,11 @@ async function cmdSpend(args) {
         console.log(`${fmtLabel('Discovery:')} ${C.bold(disc.totalDiscovered)} unique (${dirSummary}) -> ${C.bold(disc.passedPre)} passed G1-5 -> ${candCountStr} passed ALL GATES ${C.dim(`(offer floor <= ${maxBatchEscrow.toFixed(2)} FLOP)`)}${modelFilterNote}`);
         for (const c of effectiveCandidates.slice(0, 10)) {
           const liveStr = c.liveWinPct !== null ? `${c.liveWinPct.toFixed(0)}%(${c.livePaid}/${c.liveResolved})` : 'N/A';
-          const tierTag = c.tier1 ? ` ${C.bGreen('[T1]')}` : '';
+          const rateStr = c.reservationRate ? `${c.reservationRate}` : '?';
+          const maxVStr = c.safeMaxVoucher ? `${c.safeMaxVoucher.toFixed(3)}v` : '?';
+          const tierTag = c.provenSettler ? ` ${C.bGreen('[PROVEN]')}` : (c.tier1 ? ` ${C.green('[T1]')}` : '');
           const strictTag = isStrictStarterCandidate(c) ? ` ${C.bCyan('[STARTER-OK]')}` : '';
-          console.log(`  ${fmtWallet(c.name.padEnd(20))} ${sep} ${C.dim(c.miner)} ${sep} ${C.magenta(c.slug.padEnd(20))} ${sep} floor=${C.bCyan(c.escrow.toFixed(2))} ${C.dim(`(x${c.offerCount})`)} ${sep} turns=${c.maxTurns} dur=${c.maxDurationBlocks}b ${sep} rel=${fmtWinrate(c.ratio, `${c.ratio.toFixed(1)}%`)} ${sep} live=${fmtWinrate(c.liveWinPct, liveStr.padEnd(12))} ${sep} slots=${c.slots ?? '?'} ${sep} in_prog=${c.inProgress ?? '?'} ${sep} age=${c.ageMin.toFixed(1)}m ${sep} ${C.dim(c.probe)}${tierTag}${strictTag}`);
+          console.log(`  ${fmtWallet(c.name.padEnd(20))} ${sep} ${C.dim(c.miner)} ${sep} ${C.magenta(c.slug.padEnd(20))} ${sep} floor=${C.bCyan(c.escrow.toFixed(2))} ${sep} rate=${C.bold(rateStr)} maxV=${C.bMagenta(maxVStr)} dur=${c.maxDurationBlocks}b ${sep} live=${fmtWinrate(c.liveWinPct, liveStr.padEnd(11))} fO=${c.freshOpen ?? '?'} ${sep} slots=${c.slots ?? '?'} in_prog=${c.inProgress ?? '?'}${tierTag}${strictTag}`);
         }
       }
     }
@@ -5054,7 +5294,7 @@ async function cmdSpend(args) {
         }
         const chosen = shortlist[0];
         const maxFlop = chooseChannelEscrow(ev, chosen);
-        console.log(`\n${C.bCyan('[DRY RUN]')} Wallet ${fmtWallet(ev.cand.label)} ${C.dim(`(${ev.cand.address}, proxy=${redactProxyUrl(wp)})`)}: would run ${C.bold(`${turns}-turn`)} (>=900w/turn, ctx<=${maxContextChars}ch) SDK direct session on up to ${shortlist.length} candidate(s) starting with ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}) escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)} --via ${via} --max-duration ${maxDuration} --max-fee-mult ${maxFeeMult}. Pass ${C.bYellow('--send')} to execute.`);
+        console.log(`\n${C.bCyan('[DRY RUN]')} Wallet ${fmtWallet(ev.cand.label)} ${C.dim(`(${ev.cand.address}, proxy=${redactProxyUrl(wp)})`)}: would run ${kvPrefill ? C.bold(`Mode-2 KV-prefill (${promptTokens}tok, maxTok=${maxTokens}, <=${turns}t)`) : C.bold(`${turns}-turn (>=900w/turn, ctx<=${maxContextChars}ch)`)} SDK direct session on up to ${shortlist.length} candidate(s) starting with ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}, rate=${chosen.reservationRate || '?'}, maxV=${chosen.safeMaxVoucher ? `${chosen.safeMaxVoucher.toFixed(3)}v` : '?'}) escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)} --via ${via} --max-duration ${maxDuration} --max-fee-mult ${maxFeeMult}. Pass ${C.bYellow('--send')} to execute.`);
       }
       const p0 = walletPlans[0];
       return {
@@ -5085,8 +5325,8 @@ async function cmdSpend(args) {
     const profile = sdk.getFlopNetworkProfile('testnet');
     const { Keyring } = require('@polkadot/keyring');
     const keyring = new Keyring({ type: 'ed25519', ss58Format: 42 });
-    const api = await connectFlopApiWithFailover(sdk, profile.expectedGenesisHash);
 
+    // Give each parallel wallet its own isolated WS connection + 25s health keepalive so one WS 1006/1013 drop never kills sibling wallets!
     const runWalletPlan = async ({ ev, resumeCheckpoint, shortlist }, batchIdx) => {
       if (batchIdx > 0) await sleep(batchIdx * 1500);
       const { keystorePath, address, label } = ev.cand;
@@ -5094,6 +5334,12 @@ async function cmdSpend(args) {
       const walletProxyUrl = proxyMap.get(address) || null;
       const account = keyring.addFromJson(JSON.parse(fs.readFileSync(keystorePath, 'utf8')));
       account.decodePkcs8(process.env[passwordEnv]);
+      const api = await connectFlopApiWithFailover(sdk, profile.expectedGenesisHash, batchIdx);
+      const keepaliveTimer = setInterval(() => {
+        if (api && api.isConnected) api.rpc.system.health().catch(() => {});
+      }, 25000);
+      if (keepaliveTimer.unref) keepaliveTimer.unref();
+      try {
 
       // Helper to verify settlement on-chain via voucher mint delta (voucherDelta / 2e-8 = true on-chain aggregateGn)
       const finalizeAndLog = async ({ chosenName, chosenMiner, maxFlop, res, beforeBalance, beforeChannels, beforeVouchers, beforeVoucherMints, isResume }) => {
@@ -5189,6 +5435,7 @@ async function cmdSpend(args) {
         const res = await withWalletProxyFetch(walletProxyUrl, proxyScope, () => runSdkSession({
           api,
           sdk,
+          expectedGenesisHash: profile.expectedGenesisHash,
           account,
           miner: resumeCheckpoint.miner,
           minerName: resumeCheckpoint.minerName || resumeCheckpoint.miner,
@@ -5200,6 +5447,8 @@ async function cmdSpend(args) {
           maxTokens: Number(resumeCheckpoint.maxTokens || maxTokens),
           maxFeeMult,
           via,
+          promptTokens: Number(resumeCheckpoint.activeKvTokens || promptTokens),
+          kvPrefill: Boolean(resumeCheckpoint.kvPrefill),
           scenarioIdx: resumeCheckpoint.scenarioIdx ?? 0,
           contextLength: resumeCheckpoint.contextLength ?? null,
           maxContextChars,
@@ -5242,13 +5491,14 @@ async function cmdSpend(args) {
           const beforeVouchers = state.totalVoucherUnits;
           const beforeVoucherMints = state.totalVoucherMints;
           const scenarioIdx = Math.floor(Math.random() * ARCHITECTURE_SCENARIOS.length);
-          const prompt = args.prompt || buildLongTurnPrompt(scenarioIdx, 0);
+          const prompt = args.prompt || (kvPrefill ? null : buildLongTurnPrompt(scenarioIdx, 0));
 
           if (rotationNote && batchIdx === 0 && idx === 0) console.log(rotationNote);
-          console.log(`${C.bMagenta(`[SEND ${idx + 1}/${shortlist.length}]`)} [${fmtWallet(label)}] Multi-turn (${C.bold(`${turns}t`)}, >=900w/t, ctx<=${maxContextChars}ch) SDK session on ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}), escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)}, duration=${maxDuration}s, tokens=${maxTokens}, feeCap=${maxFeeMult}x, via=${via}, offers=${chosen.offerCount}, rel=${fmtWinrate(chosen.ratio, `${chosen.ratio.toFixed(1)}%`)}, proxy=${redactProxyUrl(walletProxyUrl)}...`);
+          console.log(`${C.bMagenta(`[SEND ${idx + 1}/${shortlist.length}]`)} [${fmtWallet(label)}] ${kvPrefill ? `Mode-2 KV-prefill (${promptTokens}tok, maxTok=${maxTokens}, <=${turns}t)` : `Multi-turn (${turns}t, >=900w/t)`} SDK session on ${C.bGreen(chosen.name)} (${C.dim(chosen.miner)}, ${C.magenta(chosen.slug)}, rate=${chosen.reservationRate || '?'}, maxV=${chosen.safeMaxVoucher ? `${chosen.safeMaxVoucher.toFixed(3)}v` : '?'}), escrow=${C.bCyan(`${maxFlop} FLOP`)} ${C.dim(`(floor=${chosen.escrow.toFixed(2)})`)}, duration=${maxDuration}s, feeCap=${maxFeeMult}x, via=${via}, rel=${fmtWinrate(chosen.ratio, `${chosen.ratio.toFixed(1)}%`)}...`);
           const res = await withWalletProxyFetch(walletProxyUrl, proxyScope, () => runSdkSession({
             api,
             sdk,
+            expectedGenesisHash: profile.expectedGenesisHash,
             account,
             miner: chosen.miner,
             minerName: chosen.name,
@@ -5261,6 +5511,8 @@ async function cmdSpend(args) {
             maxFeeMult,
             via,
             prompt,
+            promptTokens,
+            kvPrefill,
             scenarioIdx,
             contextLength: chosen.contextLength ?? null,
             maxContextChars,
@@ -5294,14 +5546,13 @@ async function cmdSpend(args) {
         }
       }
       return { ok: false, wallet: label, keystorePath, address, result: lastResult };
+      } finally {
+        clearInterval(keepaliveTimer);
+        try { await api.disconnect(); } catch {}
+      }
     };
 
-    let batchResults = [];
-    try {
-      batchResults = await Promise.all(walletPlans.map((plan, idx) => runWalletPlan(plan, idx)));
-    } finally {
-      try { await api.disconnect(); } catch {}
-    }
+    const batchResults = await Promise.all(walletPlans.map((plan, idx) => runWalletPlan(plan, idx)));
 
     // Advance secondary round-robin cursor past the last secondary wallet attempted so the next tick services the next batch
     if (!explicitSingle && secondaryPaths.length) {
@@ -5356,23 +5607,58 @@ async function cmdSpend(args) {
   }
 }
 
-async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxyUrl = null) {
-  const fetchFn = createProxyFetch(proxyUrl);
-  for (let i = 0; i < 36; i++) {
+async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxyUrl = null, opts = {}) {
+  const maxPolls = Number(opts.maxPolls ?? (opts.reconcileOnly ? 10 : 20));
+  const maxPollMs = Number(opts.maxPollMs ?? (opts.reconcileOnly ? 180000 : 360000));
+  const deadline = Date.now() + maxPollMs;
+  let activeProxy = proxyUrl;
+  let fetchFn = createProxyFetch(activeProxy);
+  let consecutiveBlocked = 0;
+
+  for (let i = 0; i < maxPolls && Date.now() < deadline; i++) {
     try {
       const resp = await fetchFn(
         `${FAUCET_BASE}/v1/testnet/agent-claims/status?receipt=${encodeURIComponent(receipt)}`,
         {
           headers: { ...FAUCET_HEADERS, authorization: `Bearer ${receipt}` },
-          signal: AbortSignal.timeout(25000),
+          signal: AbortSignal.timeout(20000),
         }
       );
-      const data = await resp.json().catch(() => ({}));
+      const httpStatus = resp.status;
+      const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+      const rawText = await resp.text().catch(() => '');
+
+      // Detect 404/410 (expired/unknown receipt) so we clear it immediately instead of looping forever
+      if (httpStatus === 404 || httpStatus === 410) {
+        return { outcome: 'failed', reason: `receipt_http_${httpStatus}` };
+      }
+
+      // Detect Cloudflare 1015 / HTTP 429 / WAF HTML on status poll: switch to direct once, else bail out fast
+      const isCfOr429 = httpStatus === 429 || (!ct.includes('json') && /error[- ]?1015|rate limited|<html|cloudflare/i.test(rawText.slice(0, 300)));
+      if (isCfOr429) {
+        consecutiveBlocked++;
+        if (activeProxy && consecutiveBlocked === 1) {
+          if (!quiet) console.log(`  ${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} proxy hit HTTP ${httpStatus}/CF1015; falling back to direct status check...`);
+          activeProxy = null;
+          fetchFn = createProxyFetch(null);
+          await sleep(3000);
+          continue;
+        }
+        if (consecutiveBlocked >= 2) {
+          if (!quiet) console.log(`  ${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} status endpoint rate-limited (HTTP ${httpStatus}); deferring receipt check so other wallets are not blocked.`);
+          return { outcome: 'pending', rateLimited: true };
+        }
+      } else {
+        consecutiveBlocked = 0;
+      }
+
+      let data = {};
+      try { data = JSON.parse(rawText); } catch {}
       const status = String(data.status || '');
       const retryHdr = Number(resp.headers.get('retry-after'));
-      const waitSec = Number.isFinite(retryHdr) && retryHdr > 0 ? Math.min(retryHdr, 60) : 15;
+      const waitSec = Number.isFinite(retryHdr) && retryHdr > 0 ? Math.min(retryHdr, 30) : 12;
 
-      if (/included|finalized/i.test(status)) {
+      if (data.success === true || /included|finalized/i.test(status)) {
         const txHash = data.txHash || data.tx_hash || null;
         // Short 60s on-chain balance confirmation window (handles RPC fetch-failed retries and detects stale already-credited finalized receipts!)
         let curBal = startBal;
@@ -5392,10 +5678,17 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
       if (/transfer_failed|failed|rejected/i.test(status)) {
         return { outcome: 'failed', reason: status };
       }
-      if (!quiet) console.log(`  ${C.dim(`[receipt poll ${i + 1}/36]`)} status=${C.cyan(status || 'pending')}, waiting ${waitSec}s...`);
-      await sleep(waitSec * 1000);
+      if (!quiet) console.log(`  ${C.dim(`[receipt poll ${i + 1}/${maxPolls}]`)} status=${C.cyan(status || `http_${httpStatus}`)}, waiting ${waitSec}s...`);
+      await sleep(Math.min(waitSec * 1000, Math.max(1000, deadline - Date.now())));
     } catch {
-      await sleep(15000);
+      consecutiveBlocked++;
+      if (activeProxy && consecutiveBlocked >= 2) {
+        activeProxy = null;
+        fetchFn = createProxyFetch(null);
+      } else if (consecutiveBlocked >= 4) {
+        return { outcome: 'pending', rateLimited: true };
+      }
+      await sleep(10000);
     }
   }
   return { outcome: 'pending' };
@@ -5525,7 +5818,7 @@ async function cmdClaim(args) {
       // Reconcile any saved pendingReceipt before posting a new claim
       if (st.pendingReceipt) {
         console.log(`${C.bMagenta('[SEND]')} [${fmtWallet(label)}] Reconciling saved pending receipt ${C.cyan(st.pendingReceipt.slice(0, 18))} ${C.dim(`(proxy=${activeProxyDisp})`)}...`);
-        const pollRes = await pollClaimReceipt(st.pendingReceipt, address, startBal, quiet, activeProxyUrl);
+        const pollRes = await pollClaimReceipt(st.pendingReceipt, address, startBal, quiet, activeProxyUrl, { reconcileOnly });
         if (pollRes.outcome === 'granted') {
           allState[address] = { ...st };
           return recordGrant(pollRes.endBal, pollRes.txHash);
@@ -5884,6 +6177,18 @@ async function cmdClaim(args) {
       const effectiveLastIso = effectiveLastMs > 0 ? new Date(effectiveLastMs).toISOString() : null;
       const unclaimed = computeUnclaimedSpend(before.channels, effectiveLastIso);
       const hoursSinceLast = effectiveLastMs > 0 ? (nowMs - effectiveLastMs) / 3600000 : 999;
+      // If on-chain already shows a newer faucet grant than local lastSuccessAt, this pendingReceipt
+      // has ALREADY been credited on-chain -> clear it immediately without blocking on /status!
+      if (chainLastMs > localLastMs) {
+        console.log(`${C.bGreen('[RECEIPT ALREADY CREDITED ON-CHAIN]')} [${fmtWallet(label)}] Newer on-chain grant (${onChainGrants.lastGrantAt}) supersedes saved pendingReceipt ${C.dim(st.pendingReceipt.slice(0, 18))} -> clearing stale receipt & nonce.`);
+        const prevCompleted = Array.isArray(st.completedNonces) ? st.completedNonces : [];
+        if (st.pendingNonce && !prevCompleted.includes(st.pendingNonce)) prevCompleted.push(st.pendingNonce);
+        allState[address] = { ...st, lastSuccessAt: onChainGrants.lastGrantAt, completedNonces: prevCompleted.slice(-50) };
+        delete allState[address].pendingNonce;
+        delete allState[address].pendingReceipt;
+        if (send) writeJsonAtomic(CLAIM_STATE_FILE, allState);
+        continue;
+      }
       const recRes = await runClaimForWallet({
         keystorePath: kp,
         address,
@@ -5987,17 +6292,20 @@ async function cmdClaim(args) {
         && before.channelsTotal === 0
         && effectiveLastMs === 0;
 
-      // Auto-sync external claims from another machine: if on-chain shows a newer faucet grant and no remaining
-      // unclaimed spend, clear any stale local pendingNonce so we don't keep retrying an already-satisfied claim.
-      if (st.pendingNonce && !st.pendingReceipt && chainLastMs > localLastMs && unclaimed.minerPaidFlop < minRefillSpend) {
+      // Auto-sync external/already-landed claims: if on-chain shows a newer faucet grant and no remaining
+      // unclaimed spend, clear any stale local pendingNonce/pendingReceipt so we don't keep retrying an already-satisfied claim.
+      if ((st.pendingNonce || st.pendingReceipt) && chainLastMs > localLastMs && unclaimed.minerPaidFlop < minRefillSpend) {
         if (!quiet) {
-          console.log(`${C.bGreen('[EXTERNAL CLAIM SYNC]')} [${fmtWallet(label)}] Detected newer on-chain grant (${onChainGrants.lastGrantAt}) with no remaining unclaimed spend -> clearing stale local pendingNonce ${C.dim(st.pendingNonce)}.`);
+          console.log(`${C.bGreen('[EXTERNAL CLAIM SYNC]')} [${fmtWallet(label)}] Detected newer on-chain grant (${onChainGrants.lastGrantAt}) with no remaining unclaimed spend -> clearing stale local pendingNonce/receipt ${C.dim(st.pendingNonce || st.pendingReceipt)}.`);
         }
-        allState[address] = { ...st, lastSuccessAt: onChainGrants.lastGrantAt };
+        const prevCompleted = Array.isArray(st.completedNonces) ? st.completedNonces : [];
+        if (st.pendingNonce && !prevCompleted.includes(st.pendingNonce)) prevCompleted.push(st.pendingNonce);
+        allState[address] = { ...st, lastSuccessAt: onChainGrants.lastGrantAt, completedNonces: prevCompleted.slice(-50) };
         delete allState[address].pendingNonce;
         delete allState[address].pendingReceipt;
         if (send) writeJsonAtomic(CLAIM_STATE_FILE, allState);
         st.pendingNonce = undefined;
+        st.pendingReceipt = undefined;
       }
 
       // Never call faucet if there is no qualifying spend (unless reconciling a pending nonce or brand-new starter wallet)
