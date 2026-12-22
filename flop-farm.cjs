@@ -297,6 +297,11 @@ const PROXIES_TXT_FILE = path.join(BASE_DIR, 'proxies.txt');
 const FREE_PROXIES_CACHE_FILE = path.join(STATE_DIR, 'free-proxies.json');
 const PROXIFLY_ALL_JSON_URL = 'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.json';
 const PROXYSCRAPE_TEXT_URL = 'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text';
+const PROXYSCRAPE_GH_JSON_URL = 'https://cdn.jsdelivr.net/gh/ProxyScrape/free-proxy-list@main/proxies/all/data.json';
+const IPLOCATE_TEXT_URL = 'https://cdn.jsdelivr.net/gh/iplocate/free-proxy-list@main/all-proxies.txt';
+const GEONODE_API_URL = 'https://proxylist.geonode.com/api/proxy-list?page=1&limit=500&sort_by=responseTime&sort_type=asc';
+const PROXMINT_API_BASE = 'https://proxmint.com/api/free-proxies';
+const FREEPROXY_WORLD_BASE = 'https://www.freeproxy.world/';
 const HISTORY_FILE = path.join(STATE_DIR, 'history.jsonl');
 const LOCK_FILE = path.join(STATE_DIR, 'flop-farm.lock');
 const TESTNET_RPC_LIST = [
@@ -1481,69 +1486,188 @@ async function testProxyAgainstFaucet(proxyUrl, timeoutSec = 5) {
   });
 }
 
-async function fetchProxyScrapeList(timeoutMs = 15000) {
-  const resp = await NATIVE_FETCH(PROXYSCRAPE_TEXT_URL, {
+function normalizeFreeProxyEntry(protoRaw, ipRaw, portRaw, countryRaw, source) {
+  const ip = String(ipRaw || '').trim();
+  const port = String(portRaw || '').trim();
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) || !/^\d{1,5}$/.test(port)) return null;
+  const portNum = Number(port);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+  const p = String(protoRaw || '').trim().toLowerCase();
+  let protocol = null;
+  if (p === 'socks5' || p === 'socks5h') protocol = 'socks5';
+  else if (p === 'socks4' || p === 'socks4a') protocol = 'socks4';
+  else if (p === 'http' || p === 'https') protocol = 'http';
+  else return null;
+  const url = protocol === 'socks5' ? `socks5h://${ip}:${port}` : `${protocol}://${ip}:${port}`;
+  const country = countryRaw ? String(countryRaw).trim().toUpperCase() : null;
+  return { url, protocol, ip, country: country || null, source };
+}
+
+async function fetchProtocolIpPortTextList(url, source, timeoutMs = 15000) {
+  const resp = await NATIVE_FETCH(url, {
     headers: { 'User-Agent': UA },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!resp.ok) throw new Error(`HTTP ${resp.status} for proxyscrape`);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${source}`);
   const text = await resp.text();
   const out = [];
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     const m = /^(http|https|socks4a?|socks5h?):\/\/(\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/i.exec(line);
     if (!m) continue;
-    const protoRaw = m[1].toLowerCase();
-    const ip = m[2];
-    const port = m[3];
-    const protocol = protoRaw.startsWith('socks5') ? 'socks5' : protoRaw.startsWith('socks4') ? 'socks4' : 'http';
-    const url = protocol === 'socks5' ? `socks5h://${ip}:${port}` : `${protocol}://${ip}:${port}`;
-    out.push({ url, protocol, ip, country: null, source: 'proxyscrape' });
+    const entry = normalizeFreeProxyEntry(m[1], m[2], m[3], null, source);
+    if (entry) out.push(entry);
+  }
+  return out;
+}
+
+async function fetchProxyScrapeList(timeoutMs = 15000) {
+  return fetchProtocolIpPortTextList(PROXYSCRAPE_TEXT_URL, 'proxyscrape', timeoutMs);
+}
+
+async function fetchIplocateList(timeoutMs = 15000) {
+  return fetchProtocolIpPortTextList(IPLOCATE_TEXT_URL, 'iplocate', timeoutMs);
+}
+
+async function fetchProxyScrapeGitHubList(timeoutMs = 15000) {
+  const data = await fetchJson(PROXYSCRAPE_GH_JSON_URL, { timeoutMs, retries: 1 });
+  const out = [];
+  if (!Array.isArray(data)) return out;
+  for (const x of data) {
+    const entry = normalizeFreeProxyEntry(x?.protocol, x?.ip, x?.port, x?.country_code || x?.country, 'proxyscrape_gh');
+    if (entry) out.push(entry);
+  }
+  return out;
+}
+
+async function fetchGeonodeList(timeoutMs = 15000) {
+  const data = await fetchJson(GEONODE_API_URL, { timeoutMs, retries: 1 });
+  const rows = Array.isArray(data?.data) ? data.data : [];
+  const out = [];
+  for (const x of rows) {
+    const protos = Array.isArray(x?.protocols) ? x.protocols : [];
+    for (const proto of protos) {
+      const entry = normalizeFreeProxyEntry(proto, x?.ip, x?.port, x?.country, 'geonode');
+      if (entry) out.push(entry);
+    }
+  }
+  return out;
+}
+
+async function fetchProxmintList(timeoutMs = 15000) {
+  const urls = [
+    `${PROXMINT_API_BASE}?protocol=socks5&sort=latency&page=1`,
+    `${PROXMINT_API_BASE}?protocol=socks5&sort=latency&page=2`,
+    `${PROXMINT_API_BASE}?sort=latency&page=1`,
+    `${PROXMINT_API_BASE}?sort=latency&page=2`,
+  ];
+  const results = await Promise.allSettled(urls.map((u) => fetchJson(u, { timeoutMs, retries: 1 })));
+  const out = [];
+  const seen = new Set();
+  for (const r of results) {
+    if (r.status !== 'fulfilled' || !Array.isArray(r.value?.rows)) continue;
+    for (const x of r.value.rows) {
+      const entry = normalizeFreeProxyEntry(x?.protocol, x?.ip, x?.port, x?.countryCode, 'proxmint');
+      if (entry && !seen.has(entry.url)) {
+        seen.add(entry.url);
+        out.push(entry);
+      }
+    }
+  }
+  return out;
+}
+
+async function fetchFreeProxyWorldList(timeoutMs = 15000) {
+  const urls = [
+    `${FREEPROXY_WORLD_BASE}?type=socks5&anonymity=&country=&speed=&port=&page=1`,
+    `${FREEPROXY_WORLD_BASE}?type=socks4&anonymity=&country=&speed=&port=&page=1`,
+    `${FREEPROXY_WORLD_BASE}?type=http&anonymity=&country=&speed=&port=&page=1`,
+  ];
+  const results = await Promise.allSettled(urls.map(async (u) => {
+    const resp = await NATIVE_FETCH(u, {
+      headers: { 'User-Agent': UA },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return resp.text();
+  }));
+  const out = [];
+  const seen = new Set();
+  for (const r of results) {
+    if (r.status !== 'fulfilled' || typeof r.value !== 'string') continue;
+    const tbody = r.value.match(/<tbody>([\s\S]*?)<\/tbody>/i)?.[1];
+    if (!tbody) continue;
+    const rows = tbody.match(/<tr[\s\S]*?<\/tr>/gi) || [];
+    for (const tr of rows) {
+      const ipMatch = /<td[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*<\/td>/i.exec(tr);
+      const portMatch = /href="\/\?port=(\d{1,5})"/i.exec(tr);
+      if (!ipMatch || !portMatch) continue;
+      const countryMatch = /href="\/\?country=([A-Za-z]{2})"/i.exec(tr);
+      const country = countryMatch ? countryMatch[1].toUpperCase() : null;
+      const types = [...tr.matchAll(/href="\/\?type=(http|https|socks4|socks5)"/gi)].map((m) => m[1].toLowerCase());
+      for (const proto of types) {
+        const entry = normalizeFreeProxyEntry(proto, ipMatch[1], portMatch[1], country, 'freeproxy_world');
+        if (entry && !seen.has(entry.url)) {
+          seen.add(entry.url);
+          out.push(entry);
+        }
+      }
+    }
   }
   return out;
 }
 
 async function refreshFreeProxies({ sampleSize = 200, targetWorking = 20, concurrency = 40, quiet = false } = {}) {
-  const [proxiflyRes, proxyscrapeRes] = await Promise.allSettled([
-    fetchJson(PROXIFLY_ALL_JSON_URL, { timeoutMs: 20000, retries: 2 }),
-    fetchProxyScrapeList(15000),
-  ]);
+  const providerDefs = [
+    { name: 'proxifly', url: PROXIFLY_ALL_JSON_URL, fn: async () => {
+      const raw = await fetchJson(PROXIFLY_ALL_JSON_URL, { timeoutMs: 20000, retries: 2 });
+      const out = [];
+      if (Array.isArray(raw)) {
+        for (const x of raw) {
+          if (!['http', 'socks5', 'socks4'].includes(x?.protocol)) continue;
+          const ip = String(x.ip || '');
+          const port = x.port ?? String(x.proxy || '').split(':').pop();
+          const entry = normalizeFreeProxyEntry(x.protocol, ip, port, x.geolocation?.country || null, 'proxifly');
+          if (entry) out.push(entry);
+        }
+      }
+      return out;
+    } },
+    { name: 'proxyscrape', url: PROXYSCRAPE_TEXT_URL, fn: () => fetchProxyScrapeList(15000) },
+    { name: 'proxyscrape_gh', url: PROXYSCRAPE_GH_JSON_URL, fn: () => fetchProxyScrapeGitHubList(15000) },
+    { name: 'iplocate', url: IPLOCATE_TEXT_URL, fn: () => fetchIplocateList(15000) },
+    { name: 'geonode', url: GEONODE_API_URL, fn: () => fetchGeonodeList(15000) },
+    { name: 'proxmint', url: `${PROXMINT_API_BASE}?protocol=socks5&sort=latency`, fn: () => fetchProxmintList(15000) },
+    { name: 'freeproxy_world', url: FREEPROXY_WORLD_BASE, fn: () => fetchFreeProxyWorldList(15000) },
+  ];
 
-  const proxiflyList = [];
-  const proxyscrapeList = [];
-  const sourceCounts = { proxifly: 0, proxyscrape: 0 };
-
-  if (proxiflyRes.status === 'fulfilled' && Array.isArray(proxiflyRes.value)) {
-    for (const x of proxiflyRes.value) {
-      if (!['http', 'socks5', 'socks4'].includes(x.protocol)) continue;
-      const ip = String(x.ip || '');
-      if (!ip) continue;
-      const url = x.protocol === 'socks5' ? String(x.proxy).replace(/^socks5:/i, 'socks5h:') : String(x.proxy);
-      proxiflyList.push({ url, protocol: x.protocol, ip, country: x.geolocation?.country || null, source: 'proxifly' });
-      sourceCounts.proxifly++;
+  const settled = await Promise.allSettled(providerDefs.map((p) => p.fn()));
+  const lists = [];
+  const sourceCounts = {};
+  for (let i = 0; i < providerDefs.length; i++) {
+    const name = providerDefs[i].name;
+    const res = settled[i];
+    const items = (res.status === 'fulfilled' && Array.isArray(res.value)) ? res.value : [];
+    sourceCounts[name] = items.length;
+    if (items.length > 0) {
+      items.sort(() => Math.random() - 0.5);
+      lists.push(items);
     }
   }
-  if (proxyscrapeRes.status === 'fulfilled' && Array.isArray(proxyscrapeRes.value)) {
-    for (const x of proxyscrapeRes.value) {
-      proxyscrapeList.push(x);
-      sourceCounts.proxyscrape++;
-    }
-  }
-  if (!proxiflyList.length && !proxyscrapeList.length) {
-    throw new Error('Both proxifly and proxyscrape free proxy lists failed or returned empty');
+  if (!lists.length) {
+    throw new Error('All free proxy providers failed or returned empty');
   }
 
-  // Shuffle each provider independently and interleave 50/50 so proxyscrape & proxifly get equal coverage
-  proxiflyList.sort(() => Math.random() - 0.5);
-  proxyscrapeList.sort(() => Math.random() - 0.5);
+  // Round-robin interleave across all healthy providers so every source gets balanced coverage
   const interleaved = [];
-  const maxLen = Math.max(proxiflyList.length, proxyscrapeList.length);
+  const maxLen = Math.max(...lists.map((l) => l.length));
   for (let i = 0; i < maxLen; i++) {
-    if (i < proxyscrapeList.length) interleaved.push(proxyscrapeList[i]);
-    if (i < proxiflyList.length) interleaved.push(proxiflyList[i]);
+    for (const list of lists) {
+      if (i < list.length) interleaved.push(list[i]);
+    }
   }
 
-  // Prefer unique /16 subnets across both providers (socks5, socks4, http) to maximize distinct faucet IP ranges
+  // Prefer unique /16 subnets across all providers (socks5, socks4, http) to maximize distinct faucet IP ranges
   const seenUrl = new Set();
   const seenSub = new Set();
   const candidates = [];
@@ -1568,7 +1692,7 @@ async function refreshFreeProxies({ sampleSize = 200, targetWorking = 20, concur
   }
   working.sort((a, b) => a.ms - b.ms);
   const payload = {
-    sources: [PROXIFLY_ALL_JSON_URL, PROXYSCRAPE_TEXT_URL],
+    sources: providerDefs.map((p) => p.url),
     sourceCounts,
     updatedAt: new Date().toISOString(),
     tested: candidates.length,
@@ -1577,9 +1701,10 @@ async function refreshFreeProxies({ sampleSize = 200, targetWorking = 20, concur
   };
   writeJsonAtomic(FREE_PROXIES_CACHE_FILE, payload);
   if (!quiet) {
-    console.log(`${fmtBanner('Free proxy refresh')} ${C.dim(`(proxifly=${sourceCounts.proxifly}, proxyscrape=${sourceCounts.proxyscrape})`)}: tested ${C.bold(candidates.length)} unique /16 subnets -> ${payload.proxies.length > 0 ? C.bGreen(payload.proxies.length) : C.bRed(payload.proxies.length)} working against faucet.`);
+    const countsSummary = Object.entries(sourceCounts).map(([k, v]) => `${k}=${v}`).join(', ');
+    console.log(`${fmtBanner('Free proxy refresh')} ${C.dim(`(${countsSummary})`)}: tested ${C.bold(candidates.length)} unique /16 subnets -> ${payload.proxies.length > 0 ? C.bGreen(payload.proxies.length) : C.bRed(payload.proxies.length)} working against faucet.`);
     for (const p of payload.proxies) {
-      console.log(`  ${C.bGreen('OK')}: ${C.cyan(p.url.padEnd(34))} ${fmtMs(String(p.ms).padStart(4))}  ${C.dim((p.source || '?').padEnd(11))} ${C.yellow(p.country || '?')}`);
+      console.log(`  ${C.bGreen('OK')}: ${C.cyan(p.url.padEnd(34))} ${fmtMs(String(p.ms).padStart(4))}  ${C.dim((p.source || '?').padEnd(16))} ${C.yellow(p.country || '?')}`);
     }
   }
   return payload;
@@ -4407,7 +4532,7 @@ async function runMultiTurnDirectSession({
   });
   let rt = await makeRuntime(activeApi);
 
-  const reconnectRpcIfNeeded = async (err) => {
+  const reconnectRpcIfNeeded = async (err, reauth = null) => {
     const msg = String(err?.message || err || '');
     if (!sdk || !expectedGenesisHash) return false;
     if (!/disconnected|WebSocket|1006|1013|No response received|ECONNRESET|ETIMEDOUT|timeout/i.test(msg)) return false;
@@ -4416,6 +4541,9 @@ async function runMultiTurnDirectSession({
     await sleep(3000);
     activeApi = await connectFlopApiWithFailover(sdk, expectedGenesisHash, Math.floor(Math.random() * TESTNET_RPC_LIST.length));
     rt = await makeRuntime(activeApi);
+    if (reauth?.channelId && reauth?.key && reauth?.enclaveKey) {
+      await rt.info(reauth.channelId, reauth.key, reauth.enclaveKey).catch(() => {});
+    }
     return true;
   };
 
@@ -4661,7 +4789,7 @@ async function runMultiTurnDirectSession({
     throw new Error(`offer enclave key mismatch (${channelIdHex})`);
   }
 
-  const info = await rt.info(channelId, key);
+  const info = await rt.info(channelId, key, opened.enclaveKey);
   const advertised = info.modelIdentity;
   if (!sameSessionAccount(info.minerAddress, miner) || !u8aEq(info.enclaveKey, opened.enclaveKey)) {
     throw new Error(`miner /session/info enclave key or miner mismatch (${channelIdHex})`);
@@ -4991,7 +5119,7 @@ async function runMultiTurnDirectSession({
         consecutiveRpcErrs = 0;
       } catch (snapErr) {
         consecutiveRpcErrs++;
-        const recovered = await reconnectRpcIfNeeded(snapErr).catch(() => false);
+        const recovered = await reconnectRpcIfNeeded(snapErr, { channelId, key, enclaveKey: opened.enclaveKey }).catch(() => false);
         if (recovered) continue;
         if (consecutiveRpcErrs >= 8) throw snapErr;
         await sleep(5000);
@@ -5056,7 +5184,7 @@ async function runMultiTurnDirectSession({
           deleteSessionCheckpoint(rt.agentAddress, channelIdHex);
           throw closeErr;
         }
-        await reconnectRpcIfNeeded(closeErr).catch(() => false);
+        await reconnectRpcIfNeeded(closeErr, { channelId, key, enclaveKey: opened.enclaveKey }).catch(() => false);
         const snap = await rt.snapshot(channelId).catch(() => null);
         if (snap?.channel?.state === 'Closed') {
           console.log(`[${fmtWallet(label)}] Channel ${C.cyan(`${channelIdHex.slice(0, 14)}...`)} is now ${C.bGreen('Closed')} on-chain after cooperative close attempt ${attempt}.`);
@@ -8281,7 +8409,7 @@ ${C.bold('Commands:')}
     ${C.cyan('--watch [sec]')}            Auto-refresh live view every N seconds (default: 60s)
     ${C.cyan('--exit-code')}              Exit with status 2 if 1+ wallets need manual faucet help (for alerts/scripts)
   ${C.bGreen('proxy-check')}                Test each wallet's configured proxy, exit IP, and faucet reachability
-  ${C.bGreen('proxy-refresh')}              Fetch & verify working free proxies from proxifly + proxyscrape into state/free-proxies.json
+  ${C.bGreen('proxy-refresh')}              Fetch & verify working free proxies (proxifly, proxyscrape, iplocate, geonode, proxmint, freeproxy.world) into state/free-proxies.json
     ${C.cyan('--sample <N>')}             Unique /16 subnets to test (default: 200)
     ${C.cyan('--target <N>')}             Target working proxies to cache (default: 20)
   ${C.bGreen('spend')} ${C.yellow('[--send]')}             10-gate discovery + sr25519 info-proof + direct /session/offer SDK session (DRY RUN without --send)
@@ -8309,7 +8437,7 @@ ${C.bold('Commands:')}
     ${C.cyan('--batch')}                  Force smart batching even when using a proxy pool
     ${C.cyan('--no-rotation')}            Only claim for the wallet loaded from .env (FLOP_KEYSTORE), disabling wallet rotation
     ${C.cyan('--single-wallet')}          Stop after claiming the first eligible wallet instead of sweeping all eligible wallets
-    ${C.cyan('--no-free-proxies')}        Disable proxifly + proxyscrape Tier-2 free proxy fallback
+    ${C.cyan('--no-free-proxies')}        Disable Tier-2 free proxy fallback pool
     ${C.cyan('--ignore-ip-cap')}          Bypass local per-IP 24h grant cap and local proxy cooldown checks
     ${C.cyan('--max-attempts <N>')}       Max 503 retries per run (default: 45)
   ${C.bGreen('reclaim')} ${C.yellow('[--send]')}           Sweep expired open/pendingAck/settling channels across all wallets (DRY RUN without --send)
