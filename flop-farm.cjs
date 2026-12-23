@@ -6341,7 +6341,7 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
         }
         if (consecutiveBlocked >= 2) {
           if (!quiet) console.log(`  ${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} status endpoint rate-limited (HTTP ${httpStatus}); deferring receipt check so other wallets are not blocked.`);
-          return { outcome: 'pending', rateLimited: true };
+          return { outcome: 'pending', rateLimited: true, httpStatus };
         }
       } else {
         consecutiveBlocked = 0;
@@ -6427,6 +6427,24 @@ async function cmdClaim(args) {
     const ipGrantsPerDay = limits?.faucet?.perClient?.ipGrantsPerDay ?? 3;
     const walletCap24h = Number(limits?.faucet?.agent?.rolling24HourCapFlop ?? 100);
     const faucetSigner = limits?.faucet?.signer || null;
+    if (send && !args['no-free-proxies'] && process.env.FLOP_USE_FREE_PROXIES !== '0') {
+      const freeMeta = readJsonSafe(FREE_PROXIES_CACHE_FILE, null);
+      const freeAgeMs = freeMeta?.updatedAt ? (Date.now() - Date.parse(freeMeta.updatedAt)) : Infinity;
+      const healthyFreeCount = (proxyMap._freePool || []).filter((p) => {
+        const k = proxyBucketKey(p);
+        return getProxyCooldownUntil(allState, k) <= nowMs
+          && getProxyIpGrants(allState, k, nowMs).length < ipGrantsPerDay;
+      }).length;
+      if (freeAgeMs > 2 * 3600 * 1000 || healthyFreeCount < 5) {
+        try {
+          const refreshed = await refreshFreeProxies({ sampleSize: 200, targetWorking: 20, quiet: true });
+          proxyMap._freePool = refreshed.proxies.map((x) => x.url).filter((p) => !(proxyMap._pool || []).includes(p));
+          if (!quiet) {
+            console.log(`${C.cyan('Free proxy pool refreshed:')} ${C.bGreen(proxyMap._freePool.length)} working proxies ready (was ${healthyFreeCount} healthy, age=${Number.isFinite(freeAgeMs) ? `${(freeAgeMs / 60000).toFixed(0)}m` : 'none'}).`);
+          }
+        } catch {}
+      }
+    }
     const primaryAddress = loadWalletAddress(walletPaths[0]);
     const secondaryPaths = walletPaths.slice(1);
     let rotation = readRotationState();
@@ -6545,10 +6563,33 @@ async function cmdClaim(args) {
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           if (reconcileOnly) return { ok: false, receiptCleared: true, wallet: label, address };
         } else {
-          allState[address] = { ...allState[address], pendingReceiptCheckedAt: Date.now() };
-          writeJsonAtomic(CLAIM_STATE_FILE, allState);
-          console.log(`[${fmtWallet(label)}] ${C.yellow('Saved receipt still pending')}; keeping it for next run.`);
-          return { ok: true, pending: true, wallet: label, address, receipt: st.pendingReceipt };
+          const receiptTsMs = (() => {
+            if (Number(st.pendingReceiptAt) > 0) return Number(st.pendingReceiptAt);
+            const s = String(st.pendingNonce || '');
+            if (/^\d+$/.test(s)) {
+              const ms = s.length >= 19 ? Number(BigInt(s) / 1000000n) : (s.length >= 16 ? Number(BigInt(s) / 1000n) : Number(s));
+              if (Number.isFinite(ms) && ms > 1e12) return ms;
+            }
+            return 0;
+          })();
+          const receiptAgeMs = receiptTsMs > 0 ? (Date.now() - receiptTsMs) : Infinity;
+          const PENDING_RECEIPT_EXPIRE_MS = 30 * 60 * 1000;
+          if (pollRes.rateLimited && receiptAgeMs >= PENDING_RECEIPT_EXPIRE_MS) {
+            const ageMin = Number.isFinite(receiptAgeMs) ? `${(receiptAgeMs / 60000).toFixed(0)}m` : 'unknown';
+            console.log(`[${fmtWallet(label)}] ${C.yellow(`[STALE RECEIPT EXPIRED] /status returned HTTP ${pollRes.httpStatus || '502/429'} and receipt is ${ageMin} old with no balance credit`)} -> clearing stuck receipt & rotating nonce.`);
+            nonce = nextSafeClaimNonce(nonce);
+            allState[address] = { ...allState[address], pendingNonce: nonce };
+            delete allState[address].pendingReceipt;
+            delete allState[address].pendingReceiptAt;
+            delete allState[address].pendingReceiptCheckedAt;
+            writeJsonAtomic(CLAIM_STATE_FILE, allState);
+            if (reconcileOnly) return { ok: false, receiptCleared: true, staleExpired: true, wallet: label, address };
+          } else {
+            allState[address] = { ...allState[address], pendingReceiptCheckedAt: Date.now() };
+            writeJsonAtomic(CLAIM_STATE_FILE, allState);
+            console.log(`[${fmtWallet(label)}] ${C.yellow('Saved receipt still pending')}; keeping it for next run.`);
+            return { ok: true, pending: true, wallet: label, address, receipt: st.pendingReceipt };
+          }
         }
       }
 
@@ -6675,6 +6716,7 @@ async function cmdClaim(args) {
           if (!quiet) console.log(`${C.dim(`[attempt ${attempt}/${maxAttempts}]`)} ${C.yellow('network/proxy error')} (${activeProxyDisp}, #${consecutiveNetErrors}): ${err.message}`);
           if (activeProxyUrl && consecutiveNetErrors >= 2) {
             if (await tryProxyFailover(`proxy_net_err (${err.message.slice(0, 60)})`, 1800)) {
+              attempt = Math.max(0, attempt - 1);
               await sleep(2000);
               continue;
             }
@@ -6687,6 +6729,7 @@ async function cmdClaim(args) {
         if (/error[- ]?(?:code[: ]*)?1015|rate limited/i.test(bodyText) && !contentType.includes('json')) {
           const waitSec = 600;
           if (await tryProxyFailover('cf_1015', waitSec)) {
+            attempt = Math.max(0, attempt - 1);
             await sleep(2000);
             continue;
           }
@@ -6697,6 +6740,7 @@ async function cmdClaim(args) {
         if (!contentType.includes('json') && /<html|<!doctype|cloudflare/i.test(bodyText.slice(0, 200))) {
           const waitSec = 300;
           if (await tryProxyFailover(`waf_html_HTTP_${status}`, waitSec)) {
+            attempt = Math.max(0, attempt - 1);
             await sleep(3000);
             continue;
           }
@@ -6809,6 +6853,7 @@ async function cmdClaim(args) {
               continue;
             }
             if (await tryProxyFailover(`repeated 429 (${reason || 'rate_limited'})`, Math.max(waitSec, 900))) {
+              attempt = Math.max(0, attempt - 1);
               await sleep(3000);
               continue;
             }
@@ -6819,6 +6864,7 @@ async function cmdClaim(args) {
             const coolSec = isDailyIpCap ? Math.max(waitSec, 1800) : waitSec;
             console.log(`${C.bYellow('HTTP 429 proxy/IP limit')} [${fmtWallet(label)}/${activeProxyDisp}]: reason=${reason} wait=${coolSec}s${nextIso ? ` next=${nextIso}` : ''} ${C.dim(`body=${bodySnippet}`)}`);
             if (await tryProxyFailover(`429 ${reason || 'ip_limit'}`, coolSec)) {
+              attempt = Math.max(0, attempt - 1);
               await sleep(3000);
               continue;
             }
@@ -6871,7 +6917,7 @@ async function cmdClaim(args) {
 
     // 1. Reconcile any saved pendingReceipt on any wallet first (even if caps were hit afterwards)
     const runStartMs = Date.now();
-    const MAX_SWEEP_MS = 18 * 60 * 1000;
+    const MAX_SWEEP_MS = 25 * 60 * 1000;
     const claimedResults = [];
     for (const kp of walletPaths) {
       const address = loadWalletAddress(kp);
@@ -7828,12 +7874,12 @@ async function cmdDaemon(args) {
     : Math.max(1, Math.min(walletPaths.length, Number(args.parallel ?? 6)));
   const pollSec = Math.max(5, Number(args['poll-sec'] ?? 15));
   const discoveryTtlMs = Math.max(30, Number(args['discovery-ttl-sec'] ?? 90)) * 1000;
-  const claimIntervalMs = Math.max(20, Number(args['claim-interval-sec'] ?? 60)) * 1000;
+  const claimIntervalMs = Math.max(10, Number(args['claim-interval-sec'] ?? 20)) * 1000;
   const reclaimIntervalMs = Math.max(60, Number(args['reclaim-interval-sec'] ?? 300)) * 1000;
   const helpIntervalMs = Math.max(30, Number(args['help-interval-sec'] ?? 120)) * 1000;
-  const claimAttempts = Math.max(1, Number(args['claim-attempts'] ?? 5));
-  const claimWalletMs = Math.max(15000, Number(args['claim-wallet-ms'] ?? 90000));
-  const claimFailovers = Math.max(1, Number(args['claim-failovers'] ?? 3));
+  const claimAttempts = Math.max(1, Number(args['claim-attempts'] ?? 15));
+  const claimWalletMs = Math.max(15000, Number(args['claim-wallet-ms'] ?? 300000));
+  const claimFailovers = Math.max(1, Number(args['claim-failovers'] ?? 10));
 
   const maxFeeMult = Number(args['max-fee-mult'] ?? 110.0);
   const minOffers = Number(args['min-offers'] ?? 1);
