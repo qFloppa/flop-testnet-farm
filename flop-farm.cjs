@@ -501,9 +501,12 @@ async function fetchChannelFeesViaPaymentInfo(api, address) {
   return null;
 }
 
+// Substrate ChargeTransactionPayment priority is u64::MAX-saturated at (tip + 1) * (maxBlockWeight / txWeight).
+// On FLOP testnet (maxBlock=750B, openChannelWithProfiledOffer ~2.44B -> ~307-321 tx/block), priority saturates
+// at ~0.057-0.063 FLOP (0.080 FLOP even under normal.maxTotal). Tipping above ~0.09 FLOP yields zero extra priority.
 const DEFAULT_MAX_TIP_FLOP = (() => {
   const envVal = Number(process.env.FLOP_MAX_TIP_FLOP);
-  return Number.isFinite(envVal) && envVal >= 0 ? envVal : 0.25;
+  return Number.isFinite(envVal) && envVal >= 0 ? envVal : 0.09;
 })();
 
 function formatErrorWithCause(err) {
@@ -586,22 +589,22 @@ async function estimateDynamicTipPlanck(api, { maxTipFlop = DEFAULT_MAX_TIP_FLOP
     openTips.sort((a, b) => a - b);
 
     let chosenFlop = 0;
-    let source = 'all_p60';
+    let source = 'all_p35';
     if (methodHint === 'open') {
       if (openTips.length >= 5) {
-        chosenFlop = pct(openTips, 0.75) * 1.10;
-        source = 'open_p75x1.1';
+        chosenFlop = pct(openTips, 0.35) * 1.05;
+        source = 'open_p35x1.05';
       } else {
-        chosenFlop = pct(allTips, 0.60) * 1.10;
-        source = 'all_p60x1.1';
+        chosenFlop = pct(allTips, 0.35) * 1.05;
+        source = 'all_p35x1.05';
       }
     } else {
-      chosenFlop = (openTips.length >= 5 ? Math.min(pct(allTips, 0.50), pct(openTips, 0.50)) : pct(allTips, 0.50)) * 1.05;
-      source = 'reclaim_p50x1.05';
+      chosenFlop = (openTips.length >= 5 ? Math.min(pct(allTips, 0.35), pct(openTips, 0.35)) : pct(allTips, 0.35)) * 1.05;
+      source = 'reclaim_p35x1.05';
     }
 
     if (pendingCount >= 100 && pendingTips.length > 0) {
-      const pendingFloor = pct(pendingTips, methodHint === 'open' ? 0.80 : 0.65);
+      const pendingFloor = pct(pendingTips, methodHint === 'open' ? 0.50 : 0.40);
       if (pendingFloor > chosenFlop) {
         chosenFlop = pendingFloor;
         source = `${source}+pending`;
@@ -6672,7 +6675,16 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
         return { outcome: 'failed', reason: `receipt_http_${httpStatus}` };
       }
 
-      // Detect Cloudflare 1015 / HTTP 429 / 502-504 / WAF HTML on status poll: switch to direct once, else bail out fast
+      let data = {};
+      try { data = JSON.parse(rawText); } catch {}
+      const status = String(data.status || '');
+
+      // A structured HTTP 502 with an explicit reason/status (e.g. transfer_failed) is a final unpaid failure — rotate nonce immediately.
+      if (httpStatus === 502 && (typeof data.reason === 'string' || /transfer_failed|failed|rejected/i.test(status))) {
+        return { outcome: 'failed', reason: data.reason || status || 'http_502_failed' };
+      }
+
+      // Detect Cloudflare 1015 / HTTP 429 / bare 502-504 / WAF HTML on status poll: switch to direct once, else bail out fast
       const isCfOr429 = httpStatus === 429
         || httpStatus === 502
         || httpStatus === 503
@@ -6695,9 +6707,6 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
         consecutiveBlocked = 0;
       }
 
-      let data = {};
-      try { data = JSON.parse(rawText); } catch {}
-      const status = String(data.status || '');
       const retryHdr = Number(resp.headers.get('retry-after'));
       const waitSec = Number.isFinite(retryHdr) && retryHdr > 0 ? Math.min(retryHdr, 30) : 12;
 
@@ -6743,6 +6752,7 @@ async function cmdClaim(args) {
   const smart = Boolean(args.smart);
   const ignoreIpCap = Boolean(args['ignore-ip-cap']);
   const noRotation = Boolean(args['no-rotation']);
+  const forceNew = Boolean(args.new);
   const { paths: walletPaths, explicitSingle } = resolveWalletPaths(args, { envWalletOnly: noRotation });
   const proxyMap = resolveWalletProxies(walletPaths, args);
   const passwordEnv = args['password-env'] || 'FLOP_KEY_PASSWORD';
@@ -7289,6 +7299,30 @@ async function cmdClaim(args) {
         if (trackInFlight) inFlightProxyKeys.delete(activeProxyKey);
       }
     };
+
+    // 0. If --new was passed, drop any saved pendingReceipt / pendingNonce so a fresh higher nonce is signed immediately
+    if (forceNew) {
+      let cleared = 0;
+      for (const kp of walletPaths) {
+        const address = loadWalletAddress(kp);
+        const st = allState[address];
+        if (!st || (!st.pendingReceipt && !st.pendingNonce)) continue;
+        const label = walletLabel(kp);
+        const oldNonce = String(st.pendingNonce || '');
+        const lastNonce = String(st.lastClaimNonce || '');
+        if (/^\d+$/.test(oldNonce) && (!/^\d+$/.test(lastNonce) || BigInt(oldNonce) > BigInt(lastNonce))) {
+          allState[address].lastClaimNonce = oldNonce;
+        }
+        const hadReceipt = st.pendingReceipt ? ` receipt=${st.pendingReceipt.slice(0, 18)}` : '';
+        delete allState[address].pendingReceipt;
+        delete allState[address].pendingReceiptAt;
+        delete allState[address].pendingReceiptCheckedAt;
+        delete allState[address].pendingNonce;
+        cleared++;
+        console.log(`${C.bYellow('[FORCE NEW CLAIM]')} [${fmtWallet(label)}] Cleared saved pending state${hadReceipt}${oldNonce ? ` nonce=${oldNonce}` : ''}; next claim will sign a fresh higher nonce.`);
+      }
+      if (cleared > 0 && send) writeJsonAtomic(CLAIM_STATE_FILE, allState);
+    }
 
     // 1. Reconcile any saved pendingReceipt on any wallet first (even if caps were hit afterwards)
     const runStartMs = Date.now();
@@ -8910,7 +8944,7 @@ ${C.bold('Commands:')}
     ${C.cyan('--turns <N>')}              Growing-context multi-turn count per channel (default: 12)
     ${C.cyan('--max-allowance-wait <s>')} Max seconds to wait for calibrated Gn allowance before closing (default: 900)
     ${C.cyan('--max-fee-mult <N>')}       Max fee multiplier ceiling passed to SDK (default: 110)
-    ${C.cyan('--max-tip <FLOP>')}         Max dynamic priority tip in FLOP during congestion (default: 0.25; 0 to disable)
+    ${C.cyan('--max-tip <FLOP>')}         Max dynamic priority tip in FLOP during congestion (default: 0.09; 0 to disable)
     ${C.cyan('--via <offer|auto|force>')} Channel open mode (default: offer)
     ${C.cyan('--min-offers <N>')}         Min simultaneous offers on miner (default: 2)
     ${C.cyan('--min-reliability <pct>')}  Min all-time on-chain settled reliability % (default: 55)
@@ -8930,6 +8964,7 @@ ${C.bold('Commands:')}
     ${C.cyan('--single-wallet')}          Stop after claiming the first eligible wallet instead of sweeping all eligible wallets
     ${C.cyan('--no-free-proxies')}        Disable Tier-2 free proxy fallback pool
     ${C.cyan('--ignore-ip-cap')}          Bypass local per-IP 24h grant cap and local proxy cooldown checks
+    ${C.cyan('--new')}                    Drop any saved stuck pendingReceipt/nonce and sign a fresh higher nonce immediately
     ${C.cyan('--max-attempts <N>')}       Max 503 retries per run (default: 45)
     ${C.cyan('--claim-parallel <N>')}     Concurrent wallets per claim sweep on distinct IPs (default: 3 in daemon, 1 standalone; max 4)
   ${C.bGreen('reclaim')} ${C.yellow('[--send]')}           Sweep expired open/pendingAck/settling channels across all wallets (DRY RUN without --send)
