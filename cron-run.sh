@@ -28,7 +28,7 @@ if [[ -f "$BASE_DIR/.env" ]]; then
   set +a
 fi
 
-# Ensure node and flop (0.12.2 in ~/.local/bin) are in PATH for cron
+# Ensure node and flop (0.14.0 in ~/.local/bin) are in PATH for cron
 export PATH="/home/ubuntu/.local/bin:/usr/local/bin:$PATH"
 
 LOCK_FILE="$STATE_DIR/cron-${ACTION}.lock"

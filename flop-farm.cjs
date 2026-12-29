@@ -118,6 +118,7 @@ async function loadFlopSdkInternals() {
     imp('compute-channel/direct-chat.js'),
     imp('compute-channel/fee-guard.js'),
     imp('compute-channel/flop-submitter.js'),
+    imp('compute-channel/wallet-reconciliation.js'),
     imp('watch-transaction.js'),
   ]).then(([
     directSessionChain,
@@ -131,6 +132,7 @@ async function loadFlopSdkInternals() {
     directChat,
     feeGuard,
     flopSubmitterMod,
+    walletReconMod,
     watchTx,
   ]) => ({
     createDirectSessionRuntime: directSessionChain.createDirectSessionRuntime,
@@ -152,7 +154,11 @@ async function loadFlopSdkInternals() {
     renderDirectChat: directChat.renderDirectChat,
     assertFeeMultiplierWithin: feeGuard.assertFeeMultiplierWithin,
     defaultMaxFeeMultiplierRaw: feeGuard.defaultMaxFeeMultiplierRaw,
+    finalizedView: walletReconMod.finalizedView,
+    finalizedTransactionOutcome: walletReconMod.finalizedTransactionOutcome,
+    finalizedExtrinsicEvents: walletReconMod.finalizedExtrinsicEvents,
     FinalizedTransactionError: watchTx.FinalizedTransactionError,
+    TransactionUnconfirmedError: watchTx.TransactionUnconfirmedError,
   }));
   return _sdkInternalsPromise;
 }
@@ -165,7 +171,7 @@ const MINER_DIRECTORIES = [
   { name: 'tensormesh', url: 'https://flop.tensormesh.app/api/miners' },
   { name: 'outcrop', url: 'https://m1.flop.outcrop.vc/api/miners' },
   { name: 'sslip', url: 'https://live.138-201-203-184.sslip.io/api/miners' },
-  { name: 'hayes', url: 'https://hayesfloptribe.com/api/miners', indexerUrl: 'https://hayesfloptribe.com' },
+  { name: 'hayes', url: 'https://hayesfloptribe.com/api/miners?all=1', indexerUrl: 'https://hayesfloptribe.com', timeoutMs: 30000 },
 ];
 const MODEL_SIZE_RANK = ['35b', '32b', '30b', '27b', '14b', '8b', '7b', '4b'];
 const MAILBOX_BASE = 'https://mailbox.testnet.flop.network';
@@ -341,6 +347,7 @@ const CLAIM_HELP_STATE_FILE = path.join(STATE_DIR, 'claim-help.json');
 const ROTATION_STATE_FILE = path.join(STATE_DIR, 'rotation-state.json');
 const MINER_COOLDOWN_FILE = path.join(STATE_DIR, 'miner-cooldown.json');
 const MINER_MINIMUMS_FILE = path.join(STATE_DIR, 'miner-minimums.json');
+const SKIP_MINERS_FILE = path.join(STATE_DIR, 'skip-miners.json');
 const FEE_PROBE_CACHE_FILE = path.join(STATE_DIR, 'fee-probe-cache.json');
 const MINER_MINIMUM_TTL_MS = 24 * 3600 * 1000;
 const NETWORK_BUSY_MIN_SAMPLE = 40;
@@ -670,16 +677,16 @@ async function signWithTipAndMortalEra(api, tx, signer, {
     }
     // Cap mortal era so the extrinsic expires at least 3 blocks BEFORE offer.expiry (cannot burn gas on OfferExpired)
     const maxFromFin = offerExp - finNum - 3n;
-    const minFromFin = lag + 6n;
+    const minFromFin = lag + 8n;
     const finPeriod = pickPower(maxFromFin, minFromFin);
-    if (finPeriod !== null) {
+    if (finPeriod !== null && lag < BigInt(finPeriod) / 4n) {
       birthNum = finNum;
       birthHash = finHash;
       period = finPeriod;
     } else {
       // Finality lag made finalized-head anchoring too tight; anchor at best head if safely before offer.expiry
       const maxFromBest = offerExp - bestNum - 3n;
-      const bestPeriod = pickPower(maxFromBest, 8n);
+      const bestPeriod = pickPower(maxFromBest, 16n) ?? pickPower(maxFromBest, 8n);
       if (bestPeriod === null) {
         throw new Error(`offer expiry window too tight for safe mortal era (${blocksLeftFromBest}blk left, lag=${lag}blk); No channel was submitted`);
       }
@@ -688,15 +695,21 @@ async function signWithTipAndMortalEra(api, tx, signer, {
       period = bestPeriod;
     }
   } else {
-    // Non-offer tx (forceOpen / reclaim): ensure era clears finality lag comfortably
-    const needed = lag + 12n;
-    const chosen = powers.slice().reverse().find((p) => p <= Math.max(maxEraBlocks, 64) && BigInt(p) >= needed);
-    if (chosen) {
-      period = chosen;
+    // Non-offer tx (forceOpen / reclaim): target 32-block era (~1 min inclusion under load).
+    // Only anchor at finalized head when lag < period/4 (prevents 1010: ancient birth block).
+    const targetPeriod = Math.min(64, Math.max(32, maxEraBlocks));
+    if (lag < BigInt(targetPeriod) / 4n) {
+      birthNum = finNum;
+      birthHash = finHash;
+      period = targetPeriod;
+    } else if (lag < 16n) {
+      birthNum = bestNum;
+      birthHash = bestHeader.hash;
+      period = targetPeriod;
     } else {
       birthNum = bestNum;
       birthHash = bestHeader.hash;
-      period = Math.min(64, Math.max(16, maxEraBlocks));
+      period = 64;
     }
   }
 
@@ -725,7 +738,112 @@ async function signWithTipAndMortalEra(api, tx, signer, {
     tipPlanck,
     tipFlop: Number(tipPlanck) / 1e18,
     replacedPending,
+    txHash: tx.hash?.toHex?.() || null,
+    callHash: tx.method?.hash?.toHex?.() || null,
+    signer: signer.address,
   };
+}
+
+function unconfirmedTxStatus(err) {
+  let cur = err;
+  for (let depth = 0; cur && depth < 5; depth++, cur = cur.cause) {
+    if (cur.code === 'TRANSACTION_UNCONFIRMED') return typeof cur.status === 'string' ? cur.status : '';
+  }
+  return null;
+}
+
+/**
+ * Patiently watch finalized blocks through a signed extrinsic's mortal era after watchTransaction
+ * ends without confirmation (e.g. 120s SDK timeout or node blip while the chain includes transactions
+ * in the final 1-2 blocks of their era under load).
+ * Returns:
+ * - { status: 'finalized', txHash, events, blockHash } if included & succeeded
+ * - { status: 'dead' } if era expired or account nonce moved on without it (provably unpaid)
+ * - { status: 'unknown' } if chain could not be read within giveUpMs
+ * Throws FinalizedTransactionError if included in a finalized block with ExtrinsicFailed.
+ */
+async function waitForLateFinalizedTx(api, spend, {
+  sdkInt = null,
+  label = '',
+  method = 'tx',
+  giveUpMs = 240000,
+} = {}) {
+  const internals = sdkInt || await loadFlopSdkInternals();
+  const { finalizedView, finalizedTransactionOutcome, finalizedExtrinsicEvents, FinalizedTransactionError } = internals;
+  if (typeof finalizedView !== 'function' || typeof finalizedTransactionOutcome !== 'function' || !spend?.txHash) {
+    return { status: 'unknown' };
+  }
+  const eraBirth = BigInt(spend.birthNum);
+  const eraPeriod = BigInt(spend.period);
+  const death = eraBirth + eraPeriod;
+  const giveUpAt = Date.now() + giveUpMs;
+  const prefix = label ? `[${fmtWallet(label)}] ` : '';
+  let through = eraBirth;
+  let told = false;
+  const spb = await fetchBlockSeconds(api).catch(() => DEFAULT_BLOCK_SECONDS);
+
+  for (;;) {
+    let ended = false;
+    let left = null;
+    try {
+      const view = await finalizedView(api);
+      const last = view.block < death ? view.block : death;
+      if (last > through) {
+        let matchedEvents = null;
+        const rest = {
+          txHash: spend.txHash,
+          signer: spend.signer,
+          accountNonce: BigInt(spend.nonce).toString(),
+          eraBirth: through.toString(),
+          eraPeriod: (death - through).toString(),
+        };
+        const outcome = await finalizedTransactionOutcome(api, view, rest, (mapped) => {
+          matchedEvents = mapped;
+          return true;
+        });
+        if (outcome.phase === 'finalized') {
+          return { status: 'finalized', txHash: spend.txHash, events: matchedEvents ?? [], blockHash: outcome.blockHash };
+        }
+        if (outcome.phase === 'failed') {
+          let message = 'the call failed in a finalized block';
+          try {
+            const block = await api.rpc.chain.getBlock(outcome.blockHash);
+            const idx = block.block.extrinsics.findIndex((item) => item.hash.toHex() === spend.txHash);
+            const evs = idx >= 0 && finalizedExtrinsicEvents ? await finalizedExtrinsicEvents(api, outcome.blockHash, idx) : [];
+            const failed = evs.find((e) => e.section === 'system' && e.method === 'ExtrinsicFailed');
+            const de = failed?.data?.dispatchError;
+            if (de?.module) {
+              const { util: { hexToU8a } } = await loadPolkadot();
+              const meta = api.registry.findMetaError(new Uint8Array([Number(de.module.index), hexToU8a(String(de.module.error))[0]]));
+              message = `${meta.section}.${meta.name}: ${meta.docs.join(' ')}`;
+            } else if (de) {
+              message = `Tx failed: ${JSON.stringify(de)}`;
+            }
+          } catch {}
+          if (typeof FinalizedTransactionError === 'function' && spend.callHash) {
+            throw new FinalizedTransactionError(message, spend.txHash, outcome.blockHash, spend.signer, spend.callHash);
+          }
+          throw Object.assign(new Error(message), { code: 'TRANSACTION_FINALIZED_FAILED', outcome: 'finalized_failed', txHash: spend.txHash, blockHash: outcome.blockHash });
+        }
+        if (outcome.phase === 'dead') {
+          return { status: 'dead' };
+        }
+        through = last;
+      }
+      ended = view.block >= death;
+      left = ended ? 0 : Number(death - view.block);
+    } catch (err) {
+      if (err?.code === 'TRANSACTION_FINALIZED_FAILED') throw err;
+    }
+    if (ended) return { status: 'dead' };
+    if (Date.now() >= giveUpAt) return { status: 'unknown' };
+    if (!told) {
+      told = true;
+      const estSec = left !== null ? Math.max(5, Math.ceil(left * spb)) : '?';
+      console.log(`${prefix}${C.yellow(`Late-tx watcher (${method}):`)} tx not finalized within SDK watch; scanning finalized blocks through #${death} (~${estSec}s max)...`);
+    }
+    await sleep(4000);
+  }
 }
 
 function getCachedFeeRates(maxAgeMs = 6 * 3600 * 1000) {
@@ -802,13 +920,82 @@ function serverKeyOfEndpoint(endpoint) {
 }
 
 const ATTENTION_PER_MILLION = [
-  [/qwen3-coder-30b/i, 786n], [/qwen3-32b/i, 2097n], [/qwen3-14b/i, 819n], [/qwen3-8b/i, 590n], [/qwen3-4b/i, 590n], [/qwen3-1\.7b/i, 229n],
+  [/qwen3-coder-30b/i, 786n], [/qwen3\.8-27b/i, 1600n], [/qwen3-32b/i, 2097n], [/qwen3-14b/i, 819n], [/qwen3-8b/i, 590n], [/qwen3-4b/i, 590n], [/qwen3-1\.7b/i, 229n],
   [/qwen2\.5-32b/i, 1311n], [/qwen2\.5-14b/i, 983n], [/qwen2\.5-7b/i, 401n],
 ];
 const MODEL_GN_PER_TOKEN = [
-  [/qwen3-coder-30b/i, 6n], [/qwen3-32b/i, 66n], [/qwen3-14b/i, 30n], [/qwen3-8b/i, 17n], [/qwen3-4b/i, 9n], [/qwen3-1\.7b/i, 4n],
+  [/qwen3-coder-30b/i, 7n], [/qwen3\.8-27b/i, 52n], [/qwen3-32b/i, 66n], [/qwen3-14b/i, 30n], [/qwen3-8b/i, 17n], [/qwen3-4b/i, 9n], [/qwen3-1\.7b/i, 4n],
+  [/qwen4-35b/i, 7n], [/deepseek-v4\.1/i, 33n],
   [/qwen2\.5-32b/i, 66n], [/qwen2\.5-14b/i, 30n], [/qwen2\.5-7b/i, 15n],
 ];
+
+const SS58_ADDR_RE = /^[1-9A-HJ-NP-Za-km-z]{46,50}$/;
+
+function loadSkipMinersList() {
+  const data = readJsonSafe(SKIP_MINERS_FILE, { version: 1, miners: [] });
+  return Array.isArray(data?.miners) ? data.miners.filter((m) => typeof m?.address === 'string' && SS58_ADDR_RE.test(m.address)) : [];
+}
+
+function saveSkipMinersList(miners) {
+  writeJsonAtomic(SKIP_MINERS_FILE, { version: 1, miners });
+}
+
+function getSkippedMinerSet(args = {}) {
+  const set = new Set(loadSkipMinersList().map((m) => m.address));
+  const rawArg = args['skip-miner'] || process.env.FLOP_SKIP_MINERS || '';
+  if (rawArg && rawArg !== true) {
+    for (const part of String(rawArg).split(/[\s,;]+/)) {
+      const addr = part.trim();
+      if (SS58_ADDR_RE.test(addr)) set.add(addr);
+    }
+  }
+  return set;
+}
+
+async function cmdSkip(args) {
+  if (args.add !== undefined && args.remove !== undefined) {
+    throw new Error('skip: --add and --remove cannot be used together; run them separately.');
+  }
+  let miners = loadSkipMinersList();
+  const parseList = (raw, flagName) => {
+    const parts = String(raw === true ? '' : raw).split(/[\s,;]+/).filter(Boolean);
+    if (!parts.length) throw new Error(`${flagName} requires one or more SS58 miner addresses.`);
+    for (const a of parts) {
+      if (!SS58_ADDR_RE.test(a)) throw new Error(`${flagName}: invalid miner address '${a}' (expected SS58 address).`);
+    }
+    return parts;
+  };
+
+  if (args.add !== undefined) {
+    for (const addr of parseList(args.add, '--add')) {
+      if (miners.some((m) => m.address === addr)) {
+        console.log(`${C.yellow('Already skipped:')} ${addr}`);
+      } else {
+        miners.push({ address: addr, addedAt: new Date().toISOString() });
+        console.log(`${C.bGreen('Added to skip list:')} ${addr}`);
+      }
+    }
+    saveSkipMinersList(miners);
+  } else if (args.remove !== undefined) {
+    for (const addr of parseList(args.remove, '--remove')) {
+      const before = miners.length;
+      miners = miners.filter((m) => m.address !== addr);
+      console.log(miners.length < before ? `${C.bGreen('Removed from skip list:')} ${addr}` : `${C.yellow('Not on skip list:')} ${addr}`);
+    }
+    saveSkipMinersList(miners);
+  }
+
+  if (!miners.length) {
+    console.log(`Skip list is empty (${SKIP_MINERS_FILE}). Add a miner: node flop-farm.cjs skip --add <MINER_ADDRESS>`);
+    return { ok: true, miners: [] };
+  }
+  console.log(`${fmtBanner(`SKIPPED MINERS (${miners.length})`)} — never probed or paid:`);
+  for (const m of miners) {
+    console.log(`  ${C.cyan(m.address)} ${C.dim(`(added ${String(m.addedAt || '?').slice(0, 10)})`)}`);
+  }
+  console.log(C.dim(`File: ${SKIP_MINERS_FILE}`));
+  return { ok: true, miners };
+}
 
 function attentionPerMillionForModel(model, gnPerToken = 30n) {
   for (const [re, val] of ATTENTION_PER_MILLION) if (re.test(String(model))) return val;
@@ -1014,6 +1201,14 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function sleepInterruptible(ms, shouldStop = null) {
+  if (typeof shouldStop !== 'function') return sleep(ms);
+  const end = Date.now() + ms;
+  while (!shouldStop() && Date.now() < end) {
+    await sleep(Math.min(250, Math.max(1, end - Date.now())));
+  }
+}
+
 async function mapWithConcurrency(items, concurrency, fn) {
   const results = new Array(items.length);
   let nextIdx = 0;
@@ -1086,6 +1281,40 @@ function parseTimestampMs(val) {
     return Number.isFinite(parsed) ? parsed : null;
   }
   return null;
+}
+
+function extractFaucetHealthInfo(health) {
+  const signing = health?.dependencies?.signing || {};
+  const funding = health?.dependencies?.funding?.faucet || {};
+  const indexer = health?.dependencies?.indexer || {};
+  const ipClassification = health?.dependencies?.ip_classification || {};
+  return {
+    status: health?.status || null,
+    ready: typeof health?.ready === 'boolean' ? health.ready : null,
+    live: typeof health?.live === 'boolean' ? health.live : null,
+    signingHeld: signing.held === true,
+    signingReason: signing.reason || null,
+    signingSinceSeconds: Number.isFinite(signing.sinceSeconds) ? signing.sinceSeconds : null,
+    fundingStatus: funding.status || null,
+    indexerOk: typeof indexer.ok === 'boolean' ? indexer.ok : null,
+    ipExempt: Boolean(ipClassification?.details?.exempt),
+    asOf: health?.dependencies?.funding?.asOf || null,
+  };
+}
+
+function formatFaucetFenceSummary(healthInfo) {
+  if (!healthInfo || !healthInfo.signingHeld) return null;
+  const since = Number.isFinite(healthInfo.signingSinceSeconds)
+    ? ` (held ${Math.round(healthInfo.signingSinceSeconds)}s)`
+    : '';
+  const reason = healthInfo.signingReason ? ` reason=${healthInfo.signingReason}` : '';
+  return `signer fenced${reason}${since}`;
+}
+
+async function fetchFaucetHealth() {
+  return fetchJson(`${FAUCET_BASE}/health`, { timeoutMs: 10000, retries: 1 })
+    .then(extractFaucetHealthInfo)
+    .catch(() => null);
 }
 
 const FAUCET_HEADERS = {
@@ -2298,6 +2527,7 @@ function analyzeManualClaimHelp({
   walletRecords,
   limits = null,
   chain = null,
+  faucetHealth = null,
   proxyMap,
   claimState = {},
   directExitIp = null,
@@ -2313,13 +2543,17 @@ function analyzeManualClaimHelp({
 
   const faucetStatus = limits?.faucet?.status || 'unknown';
   const faucetFunded = limits?.faucet?.funded ?? null;
-  const signingHeld = Boolean(limits?.signingHeld);
+  const healthInfo = faucetHealth || extractFaucetHealthInfo(null);
+  const signingHeld = Boolean(limits?.signingHeld || healthInfo.signingHeld);
+  const queueAccepting = limits?.faucet?.agent?.queue?.accepting;
   const globalCooldownUntil = claimState._globalCooldownUntil && claimState._globalCooldownUntil > nowMs
     ? claimState._globalCooldownUntil
     : null;
   const faucetOpen = (faucetStatus === 'open' || faucetStatus === 'unknown')
     && faucetFunded !== false
     && !signingHeld
+    && queueAccepting !== false
+    && healthInfo.ready !== false
     && !globalCooldownUntil;
 
   const recentHistory = Array.isArray(historyEntries) ? historyEntries : readRecentClaimHistory(6 * 3600 * 1000, nowMs);
@@ -2609,8 +2843,13 @@ function analyzeManualClaimHelp({
       status: faucetStatus,
       funded: faucetFunded,
       signingHeld,
+      signingReason: healthInfo.signingReason || null,
+      signingSinceSeconds: healthInfo.signingSinceSeconds,
+      healthStatus: healthInfo.status,
+      ready: healthInfo.ready,
       queueWaiting: limits?.faucet?.agent?.queue?.waiting ?? null,
       queueCapacity: limits?.faucet?.agent?.queue?.capacity ?? null,
+      queueAccepting: queueAccepting ?? null,
       globalCooldownUntil: globalCooldownUntil ? new Date(globalCooldownUntil).toISOString() : null,
     },
     claimWorker: getLockInfo('claim'),
@@ -2671,7 +2910,16 @@ function printManualClaimHelp(report, { compact = false, showAll = false, cached
 
   if (!report.faucetOpen) {
     const f = report.faucet || {};
-    console.log(`${C.bRed('[FAUCET UNAVAILABLE]')} status=${f.status} funded=${f.funded} signingHeld=${f.signingHeld}${f.globalCooldownUntil ? ` globalCooldownUntil=${f.globalCooldownUntil}` : ''} — another machine cannot claim right now either.`);
+    const fence = formatFaucetFenceSummary({
+      signingHeld: f.signingHeld,
+      signingReason: f.signingReason,
+      signingSinceSeconds: f.signingSinceSeconds,
+    });
+    const queue = f.queueAccepting === false
+      ? ` queue=paused(${f.queueWaiting ?? '?'}/${f.queueCapacity ?? '?'})`
+      : '';
+    const why = fence || (f.globalCooldownUntil ? `globalCooldownUntil=${f.globalCooldownUntil}` : 'faucet not accepting claims');
+    console.log(`${C.bRed('[FAUCET UNAVAILABLE]')} status=${f.status} funded=${f.funded} signingHeld=${f.signingHeld}${f.signingReason ? ` (${f.signingReason})` : ''}${queue}${f.globalCooldownUntil ? ` globalCooldownUntil=${f.globalCooldownUntil}` : ''} — ${why}; another machine cannot claim right now either.`);
   } else if (helpList.length > 0) {
     const partialNote = report.counts.fetchErr > 0 ? ` ${C.dim(`(${report.counts.fetchErr}/${report.counts.total} api-err)`)}` : '';
     console.log(`${C.bYellow('ACTION NEEDED:')} ${C.bRed(`${helpList.length} wallet(s)`)} need your help claiming faucet via another machine (${C.bGreen(`~+${report.totalEstRefillFlop} FLOP`)} total: ${C.bRed(`${report.counts.urgent} urgent`)}, ${C.bYellow(`${report.counts.needed} needed`)})${partialNote}`);
@@ -2704,7 +2952,9 @@ function printManualClaimHelp(report, { compact = false, showAll = false, cached
       ? C.yellow(`ACTIVE (pid=${report.claimWorker.pid}, ${report.claimWorker.ageMin ?? '?'}m)`)
       : C.dim('idle');
     const qStr = f.queueWaiting !== null && f.queueCapacity !== null ? `${f.queueWaiting}/${f.queueCapacity}` : 'N/A';
-    console.log(`${fmtLabel('Faucet:')}     status=${f.status === 'open' ? C.green(f.status) : C.bRed(f.status)} ${sep} queue=${C.bold(qStr)} ${sep} local claim worker: ${workerStr}`);
+    const queueState = f.queueAccepting === false ? C.red('paused') : f.queueAccepting === true ? C.green('accepting') : C.dim('unknown');
+    const fenceState = f.signingHeld ? ` ${sep} signing=${C.red(`held${f.signingReason ? ` (${f.signingReason})` : ''}`)}` : '';
+    console.log(`${fmtLabel('Faucet:')}     status=${f.status === 'open' ? C.green(f.status) : C.bRed(f.status)} ${sep} queue=${C.bold(qStr)} (${queueState})${fenceState} ${sep} local claim worker: ${workerStr}`);
   }
 
   if (helpList.length > 0) {
@@ -3822,6 +4072,7 @@ async function buildWalletAudit({ keystorePath, address, proxyUrl = null, direct
       status: limits.faucet?.status,
       funded: limits.faucet?.funded,
       signingHeld: limits.signingHeld,
+      queueAccepting: limits.faucet?.agent?.queue?.accepting,
       queueWaiting: limits.faucet?.agent?.queue?.waiting,
       queueCapacity: limits.faucet?.agent?.queue?.capacity,
       refillFlop: chain.agentClaims?.refillFlop,
@@ -3869,7 +4120,8 @@ function printWalletAudit({ out, state, unclaimed, ipGrants24h, ipGrantsPerDay, 
   const chain24hStr = out.onChainFaucet24h
     ? `wallet24h=${fmtWallet24h(out.onChainFaucet24h.claimedFlop, walletCap24h, walletRemaining24h)} FLOP (rem=${walletRemaining24h < MIN_FAUCET_ROOM_FLOP ? C.bRed(walletRemaining24h) : C.green(walletRemaining24h)}${out.onChainFaucet24h.nextRoomAt ? C.dim(`, +${out.onChainFaucet24h.nextRoomFlop} @ ${out.onChainFaucet24h.nextRoomAt}`) : ''})`
     : `wallet24h=${C.dim('N/A')}`;
-  console.log(`${fmtLabel('Faucet:')}    status=${faucetStatusStr} signingHeld=${signingHeldStr} queue=${C.bold(`${out.faucet.queueWaiting}/${out.faucet.queueCapacity}`)} ipGrants24h=${fmtIpGrants(ipGrants24h, ipGrantsPerDay)} ${sep} ${chain24hStr}`);
+  const queueAcceptingStr = out.faucet.queueAccepting === false ? C.red('paused') : out.faucet.queueAccepting === true ? C.green('accepting') : C.dim('unknown');
+  console.log(`${fmtLabel('Faucet:')}    status=${faucetStatusStr} signingHeld=${signingHeldStr} queue=${C.bold(`${out.faucet.queueWaiting}/${out.faucet.queueCapacity}`)} (${queueAcceptingStr}) ipGrants24h=${fmtIpGrants(ipGrants24h, ipGrantsPerDay)} ${sep} ${chain24hStr}`);
   if (out.savedClaimState) {
     console.log(`${fmtLabel('ClaimSt:')}   ${C.dim(JSON.stringify(out.savedClaimState))}`);
   }
@@ -3880,12 +4132,17 @@ async function cmdAudit(args) {
   const proxyMap = resolveWalletProxies(walletPaths, args);
   const proxyScope = resolveProxyScope(args);
   const needsDirectIp = walletPaths.some((kp) => !proxyMap.get(loadWalletAddress(kp))) || (args.address && !proxyMap.get(args.address));
-  const [chain, limits, feeMult, directExitIp] = await Promise.all([
+  const [chain, limits, faucetHealth, feeMult, directExitIp] = await Promise.all([
     fetchJson(`${FAUCET_BASE}/chain`),
     fetchJson(`${FAUCET_BASE}/limits`),
+    fetchFaucetHealth(),
     fetchNextFeeMultiplier().catch(() => null),
     needsDirectIp ? detectDirectExitIp().catch(() => null) : Promise.resolve(null),
   ]);
+  const healthInfo = faucetHealth || extractFaucetHealthInfo(null);
+  if (healthInfo.signingHeld && limits) {
+    limits.signingHeld = true;
+  }
   const claimState = readJsonSafe(CLAIM_STATE_FILE, {});
   const rotation = readRotationState();
   const cooldowns = getMinerCooldowns();
@@ -4003,6 +4260,7 @@ async function cmdAudit(args) {
     })),
     limits,
     chain,
+    faucetHealth: healthInfo,
     proxyMap,
     claimState,
     directExitIp,
@@ -4013,6 +4271,7 @@ async function cmdAudit(args) {
 
   const multiOut = {
     timestamp,
+    faucetHealth: healthInfo,
     activeWallet: activeIdx >= 0 ? results[activeIdx].out.wallet : null,
     rotationState: { mode: activeIdx === 0 ? 'primary' : 'round_robin_secondary', stage: activeStage, saved: rotation },
     allCapped: activeIdx < 0,
@@ -4057,11 +4316,16 @@ async function computeFaucetHelpReport(args = {}, { source = 'faucet-help' } = {
   const proxyMap = resolveWalletProxies(walletPaths, args);
   const allowDirect = !args.proxy;
   const needsDirectIp = allowDirect || walletPaths.some((kp) => !proxyMap.get(loadWalletAddress(kp)));
-  const [chain, limits, directExitIp] = await Promise.all([
+  const [chain, limits, faucetHealth, directExitIp] = await Promise.all([
     fetchJson(`${FAUCET_BASE}/chain`, { timeoutMs: 12000, retries: 3 }).catch(() => null),
     fetchJson(`${FAUCET_BASE}/limits`, { timeoutMs: 12000, retries: 3 }).catch(() => null),
+    fetchFaucetHealth(),
     needsDirectIp ? detectDirectExitIp().catch(() => null) : Promise.resolve(null),
   ]);
+  const healthInfo = faucetHealth || extractFaucetHealthInfo(null);
+  if (healthInfo.signingHeld && limits) {
+    limits.signingHeld = true;
+  }
   const claimState = readJsonSafe(CLAIM_STATE_FILE, {});
   const faucetSigner = limits?.faucet?.signer || null;
   const walletCap24h = Number(chain?.agentClaims?.rolling24HourCapFlop ?? limits?.faucet?.agent?.rolling24HourCapFlop ?? 100);
@@ -4127,6 +4391,7 @@ async function computeFaucetHelpReport(args = {}, { source = 'faucet-help' } = {
     walletRecords,
     limits,
     chain,
+    faucetHealth: healthInfo,
     proxyMap,
     claimState,
     directExitIp,
@@ -4204,13 +4469,14 @@ async function discoverCandidates({
   minTurns = 1,
   minOfferDurationBlocks = 600,
   skipProof = false,
+  skipMiners = null,
   onChainRates = null,
 }) {
   const [modelsResp, flopmeshAllOffersResp, ...dirSettled] = await Promise.all([
     fetchJson(GATEWAY_MODELS),
     fetchJson('https://flopmesh.com/api/session-offers?limit=500', { timeoutMs: 12000, retries: 1 }).catch(() => null),
     ...MINER_DIRECTORIES.map((d) =>
-      fetchJson(d.url, { timeoutMs: 10000, retries: 1 })
+      fetchJson(d.url, { timeoutMs: d.timeoutMs || 10000, retries: 1 })
         .then((resp) => ({ dir: d.name, indexerUrl: d.indexerUrl || resp?.indexerUrl || null, rows: Array.isArray(resp) ? resp : (resp.miners || resp.data || []) }))
         .catch(() => ({ dir: d.name, indexerUrl: d.indexerUrl || null, rows: [], failed: true }))
     ),
@@ -4258,11 +4524,19 @@ async function discoverCandidates({
   const miners = [...seen.values()];
 
   // Gates 1-5 prefilter across heterogeneous directory schemas (soft queue threshold avoids locking out all miners during peaks)
+  // Also include busy-but-reliable miners from Hayes ?all=1 (statusReason max_concurrency/slots_full/temporarily_paused with settled6h > 0),
+  // since directories count unused offers as taken slots even when on-chain capacity & live offers are open (Kriptolia 0.1.30 finding).
   const prefiltered = [];
   for (const m of miners) {
-    if (m.ready === false || m.workerReady === false) continue;
-    if (m.gasPaused === true || m.tempPaused === true) continue;
-    if (m.acceptingNow === false) continue;
+    if (skipMiners && skipMiners.has(m.miner)) continue;
+    const isBusyProvenDirRow = m.ready === false
+      && ['max_concurrency', 'slots_full', 'temporarily_paused'].includes(String(m.statusReason || ''))
+      && Number(m.settled6h || 0) > 0;
+    if (!isBusyProvenDirRow) {
+      if (m.ready === false || m.workerReady === false) continue;
+      if (m.gasPaused === true || m.tempPaused === true) continue;
+      if (m.acceptingNow === false) continue;
+    }
     const ep = (m.endpoint || '').replace(/\/$/, '');
     if (!ep) continue;
     const srvKey = serverKeyOfEndpoint(ep);
@@ -4270,7 +4544,7 @@ async function discoverCandidates({
 
     const rawSlots = m.capacity_free_slots ?? m.free_slots ?? m.freeSeats;
     const slots = Number.isFinite(Number(rawSlots)) && rawSlots !== null && rawSlots !== undefined ? Number(rawSlots) : null;
-    if (slots !== null && slots < minSlots) continue;
+    if (!isBusyProvenDirRow && slots !== null && slots < minSlots) continue;
 
     const rawInProg = m.in_progress ?? m.inProgress;
     let inProg = Number.isFinite(Number(rawInProg)) && rawInProg !== null && rawInProg !== undefined ? Number(rawInProg) : null;
@@ -4816,24 +5090,57 @@ async function runMultiTurnDirectSession({
       maxFeeMultiplierRaw,
     });
     if (ComputeChannelChainClient && FlopChainSubmitter) {
-      rtObj.chain = new ComputeChannelChainClient(
-        new FlopChainSubmitter(curApi, account, true, async (tx) => {
-          const isOpen = tx.method?.section === 'computeChannel' && /openChannel|forceOpen/i.test(tx.method?.method || '');
-          const tipInfo = await estimateDynamicTipPlanck(curApi, {
-            maxTipFlop,
-            methodHint: isOpen ? 'open' : 'other',
-          });
-          const offerExp = (isOpen && activeOpenOfferExpiry !== null) ? activeOpenOfferExpiry : null;
-          const signedMeta = await signWithTipAndMortalEra(curApi, tx, account, {
-            tipPlanck: tipInfo.tipPlanck,
-            maxEraBlocks: isOpen ? 32 : 64,
-            offerExpiryBlock: offerExp,
-            replacePendingWithTip: isOpen,
-          });
-          console.log(`[${fmtWallet(label)}] ${C.dim(`Signed ${tx.method.section}.${tx.method.method}`)} tip=${C.bCyan(`${signedMeta.tipFlop.toFixed(4)} FLOP`)} ${C.dim(`(${tipInfo.source}, pool=${tipInfo.pendingCount}, 0tip=${tipInfo.zeroTipPct}%)`)} era=${signedMeta.period}blk ${C.dim(`(birth=#${signedMeta.birthNum}${offerExp ? `, offerExp=#${offerExp}` : ''}, nonce=${signedMeta.nonce}${signedMeta.replacedPending ? ', replace-pending' : ''})`)}`);
-          return tx;
-        })
-      );
+      let lastSignedMeta = null;
+      const baseSubmitter = new FlopChainSubmitter(curApi, account, true, async (tx) => {
+        const isOpen = tx.method?.section === 'computeChannel' && /openChannel|forceOpen/i.test(tx.method?.method || '');
+        const tipInfo = await estimateDynamicTipPlanck(curApi, {
+          maxTipFlop,
+          methodHint: isOpen ? 'open' : 'other',
+        });
+        const offerExp = (isOpen && activeOpenOfferExpiry !== null) ? activeOpenOfferExpiry : null;
+        const signedMeta = await signWithTipAndMortalEra(curApi, tx, account, {
+          tipPlanck: tipInfo.tipPlanck,
+          maxEraBlocks: 32,
+          offerExpiryBlock: offerExp,
+          replacePendingWithTip: isOpen,
+        });
+        lastSignedMeta = signedMeta;
+        console.log(`[${fmtWallet(label)}] ${C.dim(`Signed ${tx.method.section}.${tx.method.method}`)} tip=${C.bCyan(`${signedMeta.tipFlop.toFixed(4)} FLOP`)} ${C.dim(`(${tipInfo.source}, pool=${tipInfo.pendingCount}, 0tip=${tipInfo.zeroTipPct}%)`)} era=${signedMeta.period}blk ${C.dim(`(birth=#${signedMeta.birthNum}${offerExp ? `, offerExp=#${offerExp}` : ''}, nonce=${signedMeta.nonce}${signedMeta.replacedPending ? ', replace-pending' : ''})`)}`);
+        return tx;
+      });
+      const patientSubmitter = new Proxy(baseSubmitter, {
+        get(target, prop) {
+          if (prop === 'submit') {
+            return async (pallet, method, args) => {
+              lastSignedMeta = null;
+              try {
+                return await target.submit(pallet, method, args);
+              } catch (err) {
+                const status = unconfirmedTxStatus(err);
+                if (status === null || status === 'SubmissionError' || !lastSignedMeta?.txHash) {
+                  throw err;
+                }
+                const late = await waitForLateFinalizedTx(curApi, lastSignedMeta, {
+                  sdkInt,
+                  label,
+                  method: `${pallet}.${method}`,
+                });
+                if (late.status === 'finalized') {
+                  console.log(`[${fmtWallet(label)}] ${C.bGreen(`Late ${pallet}.${method} finalized`)} in block ${C.cyan(late.blockHash.slice(0, 14) + '...')} — continuing session!`);
+                  return { txHash: late.txHash, events: late.events, blockHash: late.blockHash };
+                }
+                if (late.status === 'dead') {
+                  throw new Error(`${pallet}.${method} expired unincluded at era end (#${lastSignedMeta.birthNum + lastSignedMeta.period}); No channel was submitted`);
+                }
+                throw err;
+              }
+            };
+          }
+          const val = Reflect.get(target, prop);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+      rtObj.chain = new ComputeChannelChainClient(patientSubmitter);
     }
     return rtObj;
   };
@@ -5606,7 +5913,7 @@ async function runSdkSession({
   let prepared = null;
 
   try {
-    const turnBudgetMs = Math.min(2400000, Math.max(300000, Math.floor(timeoutMs * 0.65)));
+    const turnBudgetMs = Math.min(timeoutMs > 3600000 ? 7200000 : 2400000, Math.max(300000, Math.floor(timeoutMs * 0.65)));
     const runPromise = runMultiTurnDirectSession({
       api,
       sdk,
@@ -5843,7 +6150,9 @@ async function executeWalletSpendPlan({
       return { ok: settledOnChain || Boolean(res.pausedForResume), settledOnChain, stayedLocked: Boolean(newChannelOpened && after.locked > state.locked && !settledOnChain), zeroCostNoSubmit, result };
     };
 
-    const runTimeoutMs = Math.min(3300000, Math.max(600000, (maxAllowanceWaitSec + 1200) * 1000));
+    const runTimeoutMs = maxAllowanceWaitSec > 3600
+      ? Math.min(12600000, Math.max(600000, (maxAllowanceWaitSec + 1800) * 1000))
+      : Math.min(3300000, Math.max(600000, (maxAllowanceWaitSec + 1200) * 1000));
 
     // Path A: Resume an existing open-channel checkpoint instead of opening a new channel
     if (resumeCheckpoint) {
@@ -5995,13 +6304,15 @@ async function cmdSpend(args) {
   const maxInProgress = Number(args['max-in-progress'] ?? 25);
   const minReliability = Number(args['min-reliability'] ?? 55.0);
   const minLiveWinrate = Number(args['min-live-winrate'] ?? 55.0);
-  const maxDuration = Number(args['max-duration'] ?? 10800);
+  const longWindow = Boolean(args['long-window']);
+  const skipMiners = getSkippedMinerSet(args);
+  const maxDuration = Number(args['max-duration'] ?? (longWindow ? 14400 : 10800));
   const kvPrefill = !Boolean(args['no-kv-prefill']) && !args.prompt;
   const promptTokens = Math.max(4000, Math.min(34000, Number(args['prompt-tokens'] ?? DEFAULT_PROMPT_TOKENS)));
   const maxTokens = Number(args['max-tokens'] ?? (kvPrefill ? 8 : 1024));
-  const turns = Math.max(1, Number(args.turns ?? (kvPrefill ? 20 : 15)));
+  const turns = Math.max(1, Number(args.turns ?? (longWindow ? 40 : (kvPrefill ? 20 : 15))));
   const maxContextChars = Math.max(16000, Number(args['max-context-chars'] ?? DEFAULT_MAX_CONTEXT_CHARS));
-  const maxAllowanceWaitSec = Math.max(60, Number(args['max-allowance-wait'] ?? 3600));
+  const maxAllowanceWaitSec = Math.max(60, Number(args['max-allowance-wait'] ?? (longWindow ? 10800 : 3600)));
   const allowSmallModels = Boolean(args['allow-small-models']);
   const via = args.via || 'offer';
   const skipProof = Boolean(args['skip-proof']);
@@ -6014,6 +6325,7 @@ async function cmdSpend(args) {
   const release = send ? acquireLock('spend') : () => {};
 
   try {
+    const faucetHealth = await fetchFaucetHealth();
     // Gas-price gate: skip when network fee multiplier exceeds configured ceiling
     const feeMult = await fetchNextFeeMultiplier().catch(() => null);
     if (feeMult !== null && feeMult > maxFeeMult) {
@@ -6127,6 +6439,7 @@ async function cmdSpend(args) {
       }];
     } else {
       const sel = await selectActiveWallet(walletPaths, { includeSecondary: true });
+      if (faucetHealth?.signingHeld && sel.limits) sel.limits.signingHeld = true;
       if (sel.allCapped) {
         const earliest = findEarliestNextRoom(sel.checked);
         const nextDesc = earliest?.onChainGrants?.nextRoomAt
@@ -6263,6 +6576,7 @@ async function cmdSpend(args) {
           balOk: ev.balOk,
         })),
         limits: sel.limits,
+        faucetHealth,
         proxyMap,
         claimState,
         directExitIp,
@@ -6401,6 +6715,7 @@ async function cmdSpend(args) {
         minTurns: turns > 1 ? Math.min(turns, 2) : 1,
         minOfferDurationBlocks: turns > 1 ? 1200 : 300,
         skipProof,
+        skipMiners,
       })
       : { totalDiscovered: 0, dirCounts: {}, passedPre: 0, candidates: [] };
 
@@ -6648,16 +6963,52 @@ async function cmdSpend(args) {
   }
 }
 
+const DEAD_RECEIPT_MS = 5 * 60 * 1000;
+const DEAD_RECEIPT_READS = 5;
+const PENDING_RECEIPT_EXPIRE_MS = 30 * 60 * 1000;
+
+function updateBare502Count(prev, httpStatus, data, nowMs = Date.now()) {
+  const hasStructuredReason = Boolean(data && (typeof data.reason === 'string' || /transfer_failed|failed|rejected/i.test(String(data.status || ''))));
+  if (httpStatus === 502 && !hasStructuredReason) {
+    const valid = prev && typeof prev === 'object' && Number.isFinite(prev.since) && Number.isSafeInteger(prev.reads) && prev.reads > 0;
+    return valid ? { since: prev.since, reads: prev.reads + 1 } : { since: nowMs, reads: 1 };
+  }
+  if ([200, 202, 404, 410, 502].includes(httpStatus)) return null;
+  return prev || null;
+}
+
+function deadReceiptWaitedMin(bare502, nowMs = Date.now(), { ms = DEAD_RECEIPT_MS, reads = DEAD_RECEIPT_READS } = {}) {
+  if (!bare502 || typeof bare502 !== 'object') return null;
+  if (!Number.isFinite(bare502.since) || !Number.isSafeInteger(bare502.reads) || bare502.reads < reads) return null;
+  const waited = nowMs - bare502.since;
+  return waited >= ms ? Math.max(1, Math.round(waited / 60000)) : null;
+}
+
 async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxyUrl = null, opts = {}) {
   const maxPolls = Number(opts.maxPolls ?? (opts.reconcileOnly ? 10 : 20));
-  const maxPollMs = Number(opts.maxPollMs ?? (opts.reconcileOnly ? 180000 : 360000));
+  const maxPollMs = Number(opts.maxPollMs ?? (opts.reconcileOnly ? 180000 : 420000));
   const walletTag = opts.label ? `[${fmtWallet(opts.label)}] ` : '';
+  const shouldStop = typeof opts.shouldStop === 'function' ? opts.shouldStop : null;
+  const stopRequested = () => Boolean(shouldStop && shouldStop());
+  const roundRobin = Boolean(opts.roundRobin);
+  const onBare502Update = typeof opts.onBare502Update === 'function' ? opts.onBare502Update : null;
+  let bare502 = opts.bare502State && typeof opts.bare502State === 'object' ? { ...opts.bare502State } : null;
   const deadline = Date.now() + maxPollMs;
-  let activeProxy = proxyUrl;
+  // If we already observed bare 502s on this receipt, query direct first so we don't waste proxy budget
+  let activeProxy = (bare502 && bare502.reads > 0) ? null : proxyUrl;
   let fetchFn = createProxyFetch(activeProxy);
   let consecutiveBlocked = 0;
+  let bare502ThisCall = 0;
+
+  const checkBalanceCredit = async () => {
+    const cur = await fetchReaderJson(`/api/accounts/${address}`, { timeoutMs: 10000, maxAttempts: 3 }).catch(() => null);
+    if (!cur) return null;
+    const bal = parsePlanckToFlop(cur.balance);
+    return (bal !== null && bal > startBal + 0.5) ? bal : null;
+  };
 
   for (let i = 0; i < maxPolls && Date.now() < deadline; i++) {
+    if (stopRequested()) return { outcome: 'pending', interrupted: true, bare502 };
     try {
       const resp = await fetchFn(
         `${FAUCET_BASE}/v1/testnet/agent-claims/status?receipt=${encodeURIComponent(receipt)}`,
@@ -6672,6 +7023,7 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
 
       // Detect 404/410 (expired/unknown receipt) so we clear it immediately instead of looping forever
       if (httpStatus === 404 || httpStatus === 410) {
+        onBare502Update?.(null);
         return { outcome: 'failed', reason: `receipt_http_${httpStatus}` };
       }
 
@@ -6681,12 +7033,49 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
 
       // A structured HTTP 502 with an explicit reason/status (e.g. transfer_failed) is a final unpaid failure — rotate nonce immediately.
       if (httpStatus === 502 && (typeof data.reason === 'string' || /transfer_failed|failed|rejected/i.test(status))) {
+        onBare502Update?.(null);
         return { outcome: 'failed', reason: data.reason || status || 'http_502_failed' };
       }
 
-      // Detect Cloudflare 1015 / HTTP 429 / bare 502-504 / WAF HTML on status poll: switch to direct once, else bail out fast
+      // Track bare HTTP 502s (faucet dropped queued claim without returning JSON reason; Kriptolia 0.1.30 finding)
+      const nextBare502 = updateBare502Count(bare502, httpStatus, data, Date.now());
+      if (nextBare502 !== bare502) {
+        bare502 = nextBare502;
+        onBare502Update?.(bare502);
+      }
+
+      if (httpStatus === 502) {
+        bare502ThisCall++;
+        const creditedBal = await checkBalanceCredit();
+        if (creditedBal !== null) {
+          onBare502Update?.(null);
+          return { outcome: 'granted', txHash: null, endBal: creditedBal };
+        }
+        const waitedMin = deadReceiptWaitedMin(bare502, Date.now());
+        if (waitedMin !== null) {
+          return { outcome: 'dead_502', reason: `bare_502_dropped_${waitedMin}m_${bare502.reads}reads`, waitedMin, reads: bare502.reads, bare502 };
+        }
+        if (activeProxy && bare502ThisCall === 1) {
+          if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} bare HTTP 502 (count=${bare502?.reads || 1}/${DEAD_RECEIPT_READS}); confirming via direct...`);
+          activeProxy = null;
+          fetchFn = createProxyFetch(null);
+          await sleepInterruptible(3000, shouldStop);
+          continue;
+        }
+        if (opts.reconcileOnly || roundRobin) {
+          const elapsedSec = bare502 ? Math.round((Date.now() - bare502.since) / 1000) : 0;
+          if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} bare HTTP 502 (reads=${bare502?.reads || 1}/${DEAD_RECEIPT_READS}, ${elapsedSec}s/${Math.round(DEAD_RECEIPT_MS / 1000)}s); deferring to next check.`);
+          return { outcome: 'pending', bare502, httpStatus: 502 };
+        }
+        // Standalone claim mode: stay in loop polling every 60s until 5m & 5 reads confirm dead receipt
+        const waitMs = Math.min(60000, Math.max(5000, deadline - Date.now()));
+        if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} bare HTTP 502 (reads=${bare502?.reads || 1}/${DEAD_RECEIPT_READS}); re-checking in ${Math.round(waitMs / 1000)}s...`);
+        await sleepInterruptible(waitMs, shouldStop);
+        continue;
+      }
+
+      // Detect Cloudflare 1015 / HTTP 429 / 503-504 / WAF HTML on status poll: switch to direct once, else bail out fast
       const isCfOr429 = httpStatus === 429
-        || httpStatus === 502
         || httpStatus === 503
         || httpStatus === 504
         || (!ct.includes('json') && /error[- ]?(?:code[: ]*)?1015|rate limited|<html|cloudflare/i.test(rawText.slice(0, 300)));
@@ -6696,12 +7085,12 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
           if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} proxy hit HTTP ${httpStatus}/CF1015; falling back to direct status check...`);
           activeProxy = null;
           fetchFn = createProxyFetch(null);
-          await sleep(3000);
+          await sleepInterruptible(3000, shouldStop);
           continue;
         }
         if (consecutiveBlocked >= 2) {
           if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} status endpoint rate-limited (HTTP ${httpStatus}); deferring receipt check so other wallets are not blocked.`);
-          return { outcome: 'pending', rateLimited: true, httpStatus };
+          return { outcome: 'pending', rateLimited: true, httpStatus, bare502 };
         }
       } else {
         consecutiveBlocked = 0;
@@ -6718,9 +7107,11 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
           const cur = await fetchReaderJson(`/api/accounts/${address}`, { timeoutMs: 10000, maxAttempts: 4 }).catch(() => null);
           if (cur) curBal = parsePlanckToFlop(cur.balance) || curBal;
           if (curBal > startBal + 0.5) {
+            onBare502Update?.(null);
             return { outcome: 'granted', txHash, endBal: curBal };
           }
-          if (k < 5) await sleep(10000);
+          if (k < 5) await sleepInterruptible(10000, shouldStop);
+          if (stopRequested()) return { outcome: 'pending', interrupted: true, bare502 };
         }
         if (/finalized/i.test(status)) {
           return { outcome: 'stale_finalized', txHash, endBal: curBal };
@@ -6728,22 +7119,23 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
         return { outcome: 'granted', txHash, endBal: curBal };
       }
       if (/transfer_failed|failed|rejected/i.test(status)) {
+        onBare502Update?.(null);
         return { outcome: 'failed', reason: status };
       }
       if (!quiet) console.log(`  ${walletTag}${C.dim(`[receipt poll ${i + 1}/${maxPolls}]`)} status=${C.cyan(status || `http_${httpStatus}`)}, waiting ${waitSec}s...`);
-      await sleep(Math.min(waitSec * 1000, Math.max(1000, deadline - Date.now())));
+      await sleepInterruptible(Math.min(waitSec * 1000, Math.max(1000, deadline - Date.now())), shouldStop);
     } catch {
       consecutiveBlocked++;
       if (activeProxy && consecutiveBlocked >= 2) {
         activeProxy = null;
         fetchFn = createProxyFetch(null);
       } else if (consecutiveBlocked >= 4) {
-        return { outcome: 'pending', rateLimited: true };
+        return { outcome: 'pending', rateLimited: true, bare502 };
       }
-      await sleep(10000);
+      await sleepInterruptible(10000, shouldStop);
     }
   }
-  return { outcome: 'pending' };
+  return { outcome: 'pending', bare502 };
 }
 
 async function cmdClaim(args) {
@@ -6753,6 +7145,8 @@ async function cmdClaim(args) {
   const ignoreIpCap = Boolean(args['ignore-ip-cap']);
   const noRotation = Boolean(args['no-rotation']);
   const forceNew = Boolean(args.new);
+  const shouldStop = typeof args.shouldStop === 'function' ? args.shouldStop : null;
+  const stopRequested = () => Boolean(shouldStop && shouldStop());
   const { paths: walletPaths, explicitSingle } = resolveWalletPaths(args, { envWalletOnly: noRotation });
   const proxyMap = resolveWalletProxies(walletPaths, args);
   const passwordEnv = args['password-env'] || 'FLOP_KEY_PASSWORD';
@@ -6786,10 +7180,14 @@ async function cmdClaim(args) {
     const allState = readJsonSafe(CLAIM_STATE_FILE, {});
     const nowMs = Date.now();
     const needsDirectIp = allowDirect || walletPaths.some((kp) => !proxyMap.get(loadWalletAddress(kp)));
-    const [limits, directExitIp] = await Promise.all([
+    const [limits, faucetHealth, directExitIp] = await Promise.all([
       fetchJson(`${FAUCET_BASE}/limits`, { timeoutMs: 10000, retries: 2 }).catch(() => null),
+      fetchFaucetHealth(),
       needsDirectIp ? detectDirectExitIp().catch(() => null) : Promise.resolve(null),
     ]);
+    if (faucetHealth?.signingHeld && limits) {
+      limits.signingHeld = true;
+    }
     if (directExitIp && allState._lastDirectIp && allState._lastDirectIp !== directExitIp) {
       if (!quiet) {
         console.log(`${C.cyan('Direct egress IP changed')} (${C.dim(allState._lastDirectIp)} -> ${C.bCyan(directExitIp)}); using fresh per-IP grant & cooldown bucket.`);
@@ -6803,6 +7201,10 @@ async function cmdClaim(args) {
     const ipGrantsPerDay = limits?.faucet?.perClient?.ipGrantsPerDay ?? 3;
     const walletCap24h = Number(limits?.faucet?.agent?.rolling24HourCapFlop ?? 100);
     const faucetSigner = limits?.faucet?.signer || null;
+    if (!quiet && faucetHealth?.signingHeld) {
+      const fence = formatFaucetFenceSummary(faucetHealth) || 'signer fenced/held';
+      console.log(`${C.bYellow('FAUCET SIGNING HELD:')} ${fence}; queue=${limits?.faucet?.agent?.queue?.accepting === false ? 'paused' : 'unknown'} (${limits?.faucet?.agent?.queue?.waiting ?? '?'}/${limits?.faucet?.agent?.queue?.capacity ?? '?'}).`);
+    }
     if (send && !args['no-free-proxies'] && process.env.FLOP_USE_FREE_PROXIES !== '0') {
       const freeMeta = readJsonSafe(FREE_PROXIES_CACHE_FILE, null);
       const freeAgeMs = freeMeta?.updatedAt ? (Date.now() - Date.parse(freeMeta.updatedAt)) : Infinity;
@@ -6887,7 +7289,14 @@ async function cmdClaim(args) {
       };
 
       const startBal = before.balanceFlop;
-      const recordGrant = (endBal, txHash = null) => {
+      let droppedClaim = Boolean(st.droppedReceiptAt && (Date.now() - Number(st.droppedReceiptAt)) < 2 * 3600 * 1000);
+      const persistBare502 = (b502) => {
+        allState[address] = allState[address] || { ...st };
+        if (b502) allState[address].pendingReceiptBare502 = b502;
+        else delete allState[address].pendingReceiptBare502;
+        writeJsonAtomic(CLAIM_STATE_FILE, allState);
+      };
+      const recordGrant = (endBal, txHash = null, note = null) => {
         const gained = Math.max(0, endBal - startBal);
         allState[address] = allState[address] || { ...st };
         markCompletedNonce(nonce);
@@ -6896,12 +7305,14 @@ async function cmdClaim(args) {
         delete allState[address].pendingReceipt;
         delete allState[address].pendingReceiptAt;
         delete allState[address].pendingReceiptCheckedAt;
+        delete allState[address].pendingReceiptBare502;
+        delete allState[address].droppedReceiptAt;
         allState[address].lastSuccessAt = new Date().toISOString();
         allState[address].lastGainFlop = Number(gained.toFixed(6));
         recordProxyIpGrant(allState, activeProxyKey, Date.now());
         writeJsonAtomic(CLAIM_STATE_FILE, allState);
-        appendHistory({ action: 'claim', status: 'confirmed', wallet: label, address, proxy: activeProxyDisp, nonce, txHash, startBal, endBal, gained });
-        console.log(`${C.bGreen('FAUCET CLAIM CONFIRMED')} [${fmtWallet(label)}] ${C.dim(`(proxy=${activeProxyDisp})`)}: ${fmtBalance(endBal, 6)} (${C.bGreen(`+${gained.toFixed(6)} FLOP`)})${txHash ? ` tx=${C.cyan(txHash)}` : ''}`);
+        appendHistory({ action: 'claim', status: 'confirmed', wallet: label, address, proxy: activeProxyDisp, nonce, txHash, startBal, endBal, gained, ...(note ? { note } : {}) });
+        console.log(`${C.bGreen('FAUCET CLAIM CONFIRMED')} [${fmtWallet(label)}] ${C.dim(`(proxy=${activeProxyDisp}${note ? `, ${note}` : ''})`)}: ${fmtBalance(endBal, 6)} (${C.bGreen(`+${gained.toFixed(6)} FLOP`)})${txHash ? ` tx=${C.cyan(txHash)}` : ''}`);
         return { ok: true, wallet: label, address, proxy: activeProxyDisp, gained, endBal, txHash };
       };
 
@@ -6911,13 +7322,21 @@ async function cmdClaim(args) {
         nonce = nextSafeClaimNonce(nonce);
         allState[address] = { ...st, pendingNonce: nonce };
         delete allState[address].pendingReceipt;
+        delete allState[address].pendingReceiptBare502;
         writeJsonAtomic(CLAIM_STATE_FILE, allState);
       }
 
       // Reconcile any saved pendingReceipt before posting a new claim
       if (st.pendingReceipt) {
         console.log(`${C.bMagenta('[SEND]')} [${fmtWallet(label)}] Reconciling saved pending receipt ${C.cyan(st.pendingReceipt.slice(0, 18))} ${C.dim(`(proxy=${activeProxyDisp})`)}...`);
-        const pollRes = await pollClaimReceipt(st.pendingReceipt, address, startBal, quiet, activeProxyUrl, { reconcileOnly, label });
+        const pollRes = await pollClaimReceipt(st.pendingReceipt, address, startBal, quiet, activeProxyUrl, {
+          reconcileOnly,
+          roundRobin,
+          label,
+          shouldStop,
+          bare502State: st.pendingReceiptBare502 || null,
+          onBare502Update: persistBare502,
+        });
         if (pollRes.outcome === 'granted') {
           allState[address] = { ...st };
           return recordGrant(pollRes.endBal, pollRes.txHash);
@@ -6930,8 +7349,21 @@ async function cmdClaim(args) {
           delete allState[address].pendingReceipt;
           delete allState[address].pendingReceiptAt;
           delete allState[address].pendingReceiptCheckedAt;
+          delete allState[address].pendingReceiptBare502;
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           if (reconcileOnly) return { ok: false, receiptCleared: true, staleFinalized: true, wallet: label, address };
+        } else if (pollRes.outcome === 'dead_502') {
+          console.log(`[${fmtWallet(label)}] ${C.bYellow(`[DEAD RECEIPT DROPPED] /status returned bare HTTP 502 (${pollRes.reads} reads over ${pollRes.waitedMin}m) with no credit`)} -> dropping stale receipt, recording late-credit watch & rotating nonce!`);
+          droppedClaim = true;
+          nonce = nextSafeClaimNonce(nonce);
+          allState[address] = { ...allState[address], pendingNonce: nonce, droppedReceiptAt: Date.now() };
+          delete allState[address].pendingReceipt;
+          delete allState[address].pendingReceiptAt;
+          delete allState[address].pendingReceiptCheckedAt;
+          delete allState[address].pendingReceiptBare502;
+          writeJsonAtomic(CLAIM_STATE_FILE, allState);
+          appendHistory({ action: 'claim', status: 'dropped_dead_502', wallet: label, address, nonce, reads: pollRes.reads, waitedMin: pollRes.waitedMin });
+          if (reconcileOnly) return { ok: false, receiptCleared: true, dead502: true, wallet: label, address };
         } else if (pollRes.outcome === 'failed') {
           console.log(`[${fmtWallet(label)}] ${C.red(`Saved receipt failed (${pollRes.reason})`)}; clearing receipt and rotating nonce.`);
           nonce = nextSafeClaimNonce(nonce);
@@ -6939,6 +7371,7 @@ async function cmdClaim(args) {
           delete allState[address].pendingReceipt;
           delete allState[address].pendingReceiptAt;
           delete allState[address].pendingReceiptCheckedAt;
+          delete allState[address].pendingReceiptBare502;
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           if (reconcileOnly) return { ok: false, receiptCleared: true, wallet: label, address };
         } else {
@@ -6952,19 +7385,21 @@ async function cmdClaim(args) {
             return 0;
           })();
           const receiptAgeMs = receiptTsMs > 0 ? (Date.now() - receiptTsMs) : Infinity;
-          const PENDING_RECEIPT_EXPIRE_MS = 30 * 60 * 1000;
-          if (pollRes.rateLimited && receiptAgeMs >= PENDING_RECEIPT_EXPIRE_MS) {
+          if ((pollRes.rateLimited || pollRes.httpStatus === 502) && receiptAgeMs >= PENDING_RECEIPT_EXPIRE_MS) {
             const ageMin = Number.isFinite(receiptAgeMs) ? `${(receiptAgeMs / 60000).toFixed(0)}m` : 'unknown';
             console.log(`[${fmtWallet(label)}] ${C.yellow(`[STALE RECEIPT EXPIRED] /status returned HTTP ${pollRes.httpStatus || '502/429'} and receipt is ${ageMin} old with no balance credit`)} -> clearing stuck receipt & rotating nonce.`);
+            droppedClaim = true;
             nonce = nextSafeClaimNonce(nonce);
-            allState[address] = { ...allState[address], pendingNonce: nonce };
+            allState[address] = { ...allState[address], pendingNonce: nonce, droppedReceiptAt: Date.now() };
             delete allState[address].pendingReceipt;
             delete allState[address].pendingReceiptAt;
             delete allState[address].pendingReceiptCheckedAt;
+            delete allState[address].pendingReceiptBare502;
             writeJsonAtomic(CLAIM_STATE_FILE, allState);
             if (reconcileOnly) return { ok: false, receiptCleared: true, staleExpired: true, wallet: label, address };
           } else {
             allState[address] = { ...allState[address], pendingReceiptCheckedAt: Date.now() };
+            if (pollRes.bare502) allState[address].pendingReceiptBare502 = pollRes.bare502;
             writeJsonAtomic(CLAIM_STATE_FILE, allState);
             console.log(`[${fmtWallet(label)}] ${C.yellow('Saved receipt still pending')}; keeping it for next run.`);
             return { ok: true, pending: true, wallet: label, address, receipt: st.pendingReceipt };
@@ -7064,6 +7499,9 @@ async function cmdClaim(args) {
       console.log(`${C.bMagenta('[SEND]')} [${fmtWallet(label)}] Direct async faucet claim for ${fmtWallet(address)} ${C.dim(`(nonce=${nonce}, startBal=${startBal.toFixed(6)} FLOP, proxy=${activeProxyDisp})`)}...`);
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        if (stopRequested()) {
+          return { ok: false, blocked: 'interrupted', wallet: label, address, nonce };
+        }
         if (allState._globalCooldownUntil && Date.now() < allState._globalCooldownUntil) {
           return { ok: false, blocked: 'rate_limited', wallet: label, address, reason: 'global_cooldown', nonce };
         }
@@ -7099,11 +7537,11 @@ async function cmdClaim(args) {
           if (activeProxyUrl && consecutiveNetErrors >= 2) {
             if (await tryProxyFailover(`proxy_net_err (${err.message.slice(0, 60)})`, 1800)) {
               attempt = Math.max(0, attempt - 1);
-              await sleep(2000);
+              await sleepInterruptible(2000, shouldStop);
               continue;
             }
           }
-          await sleep(10000 + Math.random() * 1500);
+          await sleepInterruptible(10000 + Math.random() * 1500, shouldStop);
           continue;
         }
 
@@ -7112,7 +7550,7 @@ async function cmdClaim(args) {
           const waitSec = 600;
           if (await tryProxyFailover('cf_1015', waitSec)) {
             attempt = Math.max(0, attempt - 1);
-            await sleep(2000);
+            await sleepInterruptible(2000, shouldStop);
             continue;
           }
           appendHistory({ action: 'claim', status: 'cf_1015', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec });
@@ -7123,7 +7561,7 @@ async function cmdClaim(args) {
           const waitSec = 300;
           if (await tryProxyFailover(`waf_html_HTTP_${status}`, waitSec)) {
             attempt = Math.max(0, attempt - 1);
-            await sleep(3000);
+            await sleepInterruptible(3000, shouldStop);
             continue;
           }
           appendHistory({ action: 'claim', status: 'waf_html', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec });
@@ -7149,9 +7587,18 @@ async function cmdClaim(args) {
           if (receipt) {
             allState[address].pendingReceipt = receipt;
             allState[address].pendingReceiptAt = Date.now();
+            delete allState[address].pendingReceiptBare502;
             writeJsonAtomic(CLAIM_STATE_FILE, allState);
             console.log(`${C.bGreen('CLAIM ACCEPTED')} [${fmtWallet(label)}] (${fmtHttpStatus(status)}, receipt=${C.cyan(receipt.slice(0, 18))}, proxy=${activeProxyDisp})! Polling /status...`);
-            const pollRes = await pollClaimReceipt(receipt, address, startBal, quiet, activeProxyUrl, { label });
+            const pollRes = await pollClaimReceipt(receipt, address, startBal, quiet, activeProxyUrl, {
+              roundRobin,
+              label,
+              shouldStop,
+              onBare502Update: persistBare502,
+            });
+            if (pollRes.interrupted) {
+              return { ok: true, pending: true, interrupted: true, wallet: label, address, proxy: activeProxyDisp, nonce, receipt };
+            }
             if (pollRes.outcome === 'granted') {
               return recordGrant(pollRes.endBal, pollRes.txHash);
             }
@@ -7162,8 +7609,25 @@ async function cmdClaim(args) {
               payload = buildPayload(nonce);
               allState[address].pendingNonce = nonce;
               delete allState[address].pendingReceipt;
+              delete allState[address].pendingReceiptBare502;
               writeJsonAtomic(CLAIM_STATE_FILE, allState);
-              await sleep(3000);
+              await sleepInterruptible(3000, shouldStop);
+              continue;
+            }
+            if (pollRes.outcome === 'dead_502') {
+              console.log(`[${fmtWallet(label)}] ${C.bYellow(`[DEAD RECEIPT DROPPED] /status returned bare HTTP 502 (${pollRes.reads} reads over ${pollRes.waitedMin}m)`)} -> rotating nonce and retrying immediately...`);
+              droppedClaim = true;
+              nonce = nextSafeClaimNonce(nonce);
+              payload = buildPayload(nonce);
+              allState[address].pendingNonce = nonce;
+              allState[address].droppedReceiptAt = Date.now();
+              delete allState[address].pendingReceipt;
+              delete allState[address].pendingReceiptAt;
+              delete allState[address].pendingReceiptCheckedAt;
+              delete allState[address].pendingReceiptBare502;
+              writeJsonAtomic(CLAIM_STATE_FILE, allState);
+              appendHistory({ action: 'claim', status: 'dropped_dead_502', wallet: label, address, nonce, reads: pollRes.reads, waitedMin: pollRes.waitedMin });
+              await sleepInterruptible(10000, shouldStop);
               continue;
             }
             if (pollRes.outcome === 'failed') {
@@ -7172,10 +7636,14 @@ async function cmdClaim(args) {
               payload = buildPayload(nonce);
               allState[address].pendingNonce = nonce;
               delete allState[address].pendingReceipt;
+              delete allState[address].pendingReceiptBare502;
               writeJsonAtomic(CLAIM_STATE_FILE, allState);
-              await sleep(5000);
+              await sleepInterruptible(5000, shouldStop);
               continue;
             }
+            allState[address].pendingReceiptCheckedAt = Date.now();
+            if (pollRes.bare502) allState[address].pendingReceiptBare502 = pollRes.bare502;
+            writeJsonAtomic(CLAIM_STATE_FILE, allState);
             appendHistory({ action: 'claim', status: 'accepted_pending_receipt', wallet: label, address, proxy: activeProxyDisp, nonce, receipt, startBal });
             console.log(`[${fmtWallet(label)}] ${C.yellow('Claim accepted; receipt still pending.')} Keeping receipt saved for next run.`);
             return { ok: true, pending: true, wallet: label, address, proxy: activeProxyDisp, nonce, receipt };
@@ -7184,7 +7652,7 @@ async function cmdClaim(args) {
           // Fallback if 202 returned without receipt: poll on-chain balance
           console.log(`${C.bGreen('CLAIM ACCEPTED')} [${fmtWallet(label)}] (${fmtHttpStatus(status)}, no receipt)! Waiting up to 3m for on-chain balance increase...`);
           for (let i = 0; i < 18; i++) {
-            await sleep(10000);
+            await sleepInterruptible(10000, shouldStop);
             try {
               const cur = await fetchReaderJson(`/api/accounts/${address}`, { timeoutMs: 10000, maxAttempts: 4 });
               const curBal = parsePlanckToFlop(cur.balance) || 0;
@@ -7208,7 +7676,7 @@ async function cmdClaim(args) {
           delete allState[address].pendingReceipt;
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           console.log(`[${fmtWallet(label)}] ${C.yellow('409 nonce_reused')} — rotated above floor ${floor} to fresh nonce ${C.cyan(nonce)} and retrying...`);
-          await sleep(3000);
+          await sleepInterruptible(3000, shouldStop);
           continue;
         }
 
@@ -7231,12 +7699,12 @@ async function cmdClaim(args) {
             transient429Count++;
             console.log(`${C.bYellow('HTTP 429 transient')} [${fmtWallet(label)}/${activeProxyDisp}] (attempt ${attempt}/${maxAttempts}, #${transient429Count}): reason=${reason} wait=${waitSec}s ${C.dim(`body=${bodySnippet}`)}`);
             if (transient429Count <= 1 && attempt < maxAttempts) {
-              await sleep((waitSec + 1 + Math.random() * 2) * 1000);
+              await sleepInterruptible((waitSec + 1 + Math.random() * 2) * 1000, shouldStop);
               continue;
             }
             if (await tryProxyFailover(`repeated 429 (${reason || 'rate_limited'})`, Math.max(waitSec, 900))) {
               attempt = Math.max(0, attempt - 1);
-              await sleep(3000);
+              await sleepInterruptible(3000, shouldStop);
               continue;
             }
           }
@@ -7247,7 +7715,7 @@ async function cmdClaim(args) {
             console.log(`${C.bYellow('HTTP 429 proxy/IP limit')} [${fmtWallet(label)}/${activeProxyDisp}]: reason=${reason} wait=${coolSec}s${nextIso ? ` next=${nextIso}` : ''} ${C.dim(`body=${bodySnippet}`)}`);
             if (await tryProxyFailover(`429 ${reason || 'ip_limit'}`, coolSec)) {
               attempt = Math.max(0, attempt - 1);
-              await sleep(3000);
+              await sleepInterruptible(3000, shouldStop);
               continue;
             }
             appendHistory({ action: 'claim', status: 'rate_limited', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec: coolSec, nextIso, isIpLimit: true, reason, body: bodySnippet });
@@ -7265,8 +7733,21 @@ async function cmdClaim(args) {
 
         if (status === 400 || status === 401 || status === 403 || reason === 'agent_spend_missing') {
           if (reason === 'agent_spend_missing') {
+            // A previously dropped or queued claim often lands late right before returning agent_spend_missing:
+            // re-check balance (and on-chain grant history) so late-paid grants are credited cleanly!
+            const maxChecks = droppedClaim ? 3 : 1;
+            for (let ck = 0; ck < maxChecks; ck++) {
+              const cur = await fetchReaderJson(`/api/accounts/${address}`, { timeoutMs: 10000, maxAttempts: 3 }).catch(() => null);
+              const curBal = cur ? (parsePlanckToFlop(cur.balance) || startBal) : startBal;
+              if (curBal > startBal + 0.5) {
+                return recordGrant(curBal, null, droppedClaim ? 'late_dropped_grant' : 'detected_on_spend_missing');
+              }
+              if (ck + 1 < maxChecks) await sleepInterruptible(5000, shouldStop);
+            }
             delete allState[address].pendingNonce;
             delete allState[address].pendingReceipt;
+            delete allState[address].pendingReceiptBare502;
+            delete allState[address].droppedReceiptAt;
           }
           const nextIso = (body.details && body.details.nextEligibleAt) || body.nextEligibleAt || null;
           if (nextIso && Number.isFinite(Date.parse(nextIso))) {
@@ -7287,9 +7768,35 @@ async function cmdClaim(args) {
           return { ok: false, blocked: 'low_balance', wallet: label, address, waitSec };
         }
 
-        // 503 faucet_busy / signing_held / 5xx -> retry with SAME nonce + jitter 0.5-2.0s
+        if (reason === 'signing_held') {
+          const liveHealth = await fetchFaucetHealth();
+          const waitSec = ra && Number.isFinite(ra) && ra > 0 ? ra : 60;
+          allState._globalCooldownUntil = Math.max(allState._globalCooldownUntil || 0, Date.now() + waitSec * 1000);
+          writeJsonAtomic(CLAIM_STATE_FILE, allState);
+          appendHistory({ action: 'claim', status: 'signing_held', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec });
+          const fence = formatFaucetFenceSummary(liveHealth) || 'faucet signer is fenced/held';
+          console.log(`${C.bRed('STOPPING on HTTP 503 (signing_held)')} (${fence}): preserving nonce ${C.cyan(nonce)} and pausing claims for ${waitSec}s.`);
+          return { ok: false, blocked: 'signing_held', wallet: label, address, nonce, waitSec, faucetHealth: liveHealth };
+        }
+
+        if (reason === 'faucet_busy') {
+          // The signer fence can engage mid-request. Probe /health before sleeping so an
+          // in-flight worker stops instead of burning its proxy budget through a fence.
+          const liveHealth = await fetchFaucetHealth();
+          if (liveHealth?.signingHeld) {
+            const waitSec = ra && Number.isFinite(ra) && ra > 0 ? Math.max(ra, 60) : 60;
+            allState._globalCooldownUntil = Math.max(allState._globalCooldownUntil || 0, Date.now() + waitSec * 1000);
+            writeJsonAtomic(CLAIM_STATE_FILE, allState);
+            const fence = formatFaucetFenceSummary(liveHealth) || 'signer fenced/held';
+            appendHistory({ action: 'claim', status: 'signing_held', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec, source: 'health' });
+            console.log(`${C.bRed('STOPPING on faucet fence')} (${fence}): preserving nonce ${C.cyan(nonce)} and pausing claims for ${waitSec}s.`);
+            return { ok: false, blocked: 'signing_held', wallet: label, address, nonce, waitSec, faucetHealth: liveHealth };
+          }
+        }
+
+        // 503 faucet_busy / 5xx -> retry with SAME nonce + jitter 0.5-2.0s
         const delaySec = (ra && Number.isFinite(ra) && ra > 0 ? Math.min(ra, 120) : 30) + (0.5 + Math.random() * 1.5);
-        await sleep(delaySec * 1000);
+        await sleepInterruptible(delaySec * 1000, shouldStop);
       }
 
       appendHistory({ action: 'claim', status: 'max_attempts_reached', wallet: label, address, proxy: activeProxyDisp, nonce, maxAttempts });
@@ -7317,6 +7824,7 @@ async function cmdClaim(args) {
         delete allState[address].pendingReceipt;
         delete allState[address].pendingReceiptAt;
         delete allState[address].pendingReceiptCheckedAt;
+        delete allState[address].pendingReceiptBare502;
         delete allState[address].pendingNonce;
         cleared++;
         console.log(`${C.bYellow('[FORCE NEW CLAIM]')} [${fmtWallet(label)}] Cleared saved pending state${hadReceipt}${oldNonce ? ` nonce=${oldNonce}` : ''}; next claim will sign a fresh higher nonce.`);
@@ -7364,12 +7872,15 @@ async function cmdClaim(args) {
         delete allState[address].pendingReceipt;
         delete allState[address].pendingReceiptAt;
         delete allState[address].pendingReceiptCheckedAt;
+        delete allState[address].pendingReceiptBare502;
+        delete allState[address].droppedReceiptAt;
         if (send) writeJsonAtomic(CLAIM_STATE_FILE, allState);
         continue;
       }
-      // During rapid daemon claim passes, don't re-hammer /status on the same pendingReceipt more than once every 4m
+      // During rapid daemon claim passes, poll pendingReceipt every 60s so dead 502 receipts are dropped in ~5m (not 30m)
       const lastCheckedMs = Number(st.pendingReceiptCheckedAt || 0);
-      if (roundRobin && lastCheckedMs > 0 && (Date.now() - lastCheckedMs) < 240000) {
+      const reconcileMinIntervalMs = st.pendingReceiptBare502 ? 55000 : 90000;
+      if (roundRobin && lastCheckedMs > 0 && (Date.now() - lastCheckedMs) < reconcileMinIntervalMs) {
         continue;
       }
       const recRes = await runClaimForWallet({
@@ -7405,9 +7916,16 @@ async function cmdClaim(args) {
       return { ok: false, blocked: 'rate_limited', msg };
     }
 
-    // 2b. If faucet /limits reports agent queue is currently closed (accepting=false while draining),
-    // skip fresh POST bursts so we don't needlessly burn all proxies into CF-1015 cooldowns.
+    // 2b. If faucet /limits or /health reports the signer is fenced/held or the agent queue is
+    // closed (accepting=false while draining), skip fresh POST bursts so we don't burn proxies.
     const queueInfo = limits?.faucet?.agent?.queue;
+    const faucetSigningHeld = Boolean(limits?.signingHeld || faucetHealth?.signingHeld);
+    if (send && !args['force-post'] && faucetSigningHeld) {
+      const fence = formatFaucetFenceSummary(faucetHealth) || 'signer fenced/held';
+      const msg = `Faucet signing is held (${fence}); skipping new claim POSTs this pass so proxies stay fresh.`;
+      if (!quiet) console.log(fmtNoticeMsg(msg));
+      return { ok: false, blocked: 'signing_held', faucetHealth, msg };
+    }
     if (send && !args['force-post'] && queueInfo && queueInfo.accepting === false) {
       const msg = `Faucet queue currently paused (accepting=false, waiting=${queueInfo.waiting ?? '?'}/${queueInfo.capacity ?? '?'}); skipping new claim POSTs this pass so proxies stay fresh.`;
       if (!quiet) console.log(fmtNoticeMsg(msg));
@@ -7438,8 +7956,9 @@ async function cmdClaim(args) {
     }
 
     const claimWorker = async (workerId) => {
-      if (workerId > 0) await sleep(workerId * 1500);
+      if (workerId > 0) await sleepInterruptible(workerId * 1500, shouldStop);
       while (!stopSweep) {
+        if (stopRequested()) break;
         if (send && claimedResults.length > 0 && (Date.now() - runStartMs) > MAX_SWEEP_MS) {
           if (!sweepBudgetLogged && !quiet) {
             sweepBudgetLogged = true;
@@ -7711,6 +8230,7 @@ async function cmdClaim(args) {
           }
         }
         claimedResults.push(res);
+        if (res.blocked === 'signing_held') stopSweep = true;
         if (explicitSingle || args['single-wallet']) {
           stopSweep = true;
           break;
@@ -8046,14 +8566,15 @@ async function cmdReclaim(args) {
           const tx = api.tx.computeChannel[call](id);
           const attemptTip = await estimateDynamicTipPlanck(api, { maxTipFlop, methodHint: 'reclaim' });
           let signedOk = false;
+          let signedMeta = null;
           try {
-            const sm = await signWithTipAndMortalEra(api, tx, signerAccount, {
+            signedMeta = await signWithTipAndMortalEra(api, tx, signerAccount, {
               tipPlanck: attemptTip.tipPlanck,
-              maxEraBlocks: 64,
+              maxEraBlocks: 32,
               replacePendingWithTip: attempt > 1,
             });
             signedOk = true;
-            if (!quiet) console.log(`[${fmtWallet(label)}]${sponsorTag} ${C.dim(`Signed computeChannel.${call}`)} tip=${C.bCyan(`${sm.tipFlop.toFixed(4)} FLOP`)} era=${sm.period}blk nonce=${sm.nonce}`);
+            if (!quiet) console.log(`[${fmtWallet(label)}]${sponsorTag} ${C.dim(`Signed computeChannel.${call}`)} tip=${C.bCyan(`${signedMeta.tipFlop.toFixed(4)} FLOP`)} era=${signedMeta.period}blk nonce=${signedMeta.nonce}`);
           } catch (signErr) {
             txRes = { ok: false, code: 'SIGN_FAILED', message: formatErrorWithCause(signErr).slice(0, 240) };
           }
@@ -8068,7 +8589,7 @@ async function cmdReclaim(args) {
               if (typeof unsub === 'function') { try { unsub(); } catch {} }
               resolve(v);
             };
-            const timer = setTimeout(() => finish({ ok: false, code: 'WAIT_TIMEOUT', message: 'no inclusion within 60s' }), 60000);
+            const timer = setTimeout(() => finish({ ok: false, code: 'WAIT_TIMEOUT', message: 'no inclusion within 110s' }), 110000);
 
             const p = tx.send(({ status, dispatchError, txHash }) => {
               if (dispatchError) {
@@ -8091,6 +8612,22 @@ async function cmdReclaim(args) {
               }).catch((err) => finish({ ok: false, code: 'TX_FAILED', message: formatErrorWithCause(err).slice(0, 240) }));
             }
           });
+
+          if (!txRes.ok && (txRes.code === 'WAIT_TIMEOUT' || txRes.code === 'TX_REJECTED') && signedMeta?.txHash) {
+            try {
+              const late = await waitForLateFinalizedTx(api, signedMeta, {
+                label,
+                method: `computeChannel.${call}`,
+                giveUpMs: 150000,
+              });
+              if (late.status === 'finalized') {
+                txRes = { ok: true, txHash: late.txHash, block: late.blockHash, late: true };
+              }
+            } catch (lateErr) {
+              const lmsg = formatErrorWithCause(lateErr).slice(0, 240);
+              txRes = { ok: false, code: lmsg.includes('SessionNotExpired') ? 'NOT_EXPIRED' : 'DISPATCH_ERROR', message: lmsg, txHash: signedMeta.txHash };
+            }
+          }
 
           if (txRes.ok || !/outdated|Stale|Priority is too low/i.test(String(txRes.message || '')) || attempt === 2) break;
           await sleep(4000);
@@ -8314,7 +8851,6 @@ function makeWakeableTimer() {
     };
     wakeFn = finish;
     timer = setTimeout(finish, Math.max(50, ms));
-    if (timer.unref) timer.unref();
   });
   const wake = () => { if (wakeFn) wakeFn(); };
   return { wait, wake };
@@ -8348,13 +8884,15 @@ async function cmdDaemon(args) {
   const maxInProgress = Number(args['max-in-progress'] ?? 25);
   const minReliability = Number(args['min-reliability'] ?? 55.0);
   const minLiveWinrate = Number(args['min-live-winrate'] ?? 55.0);
-  const maxDuration = Number(args['max-duration'] ?? 10800);
+  const longWindow = Boolean(args['long-window']);
+  const skipMiners = getSkippedMinerSet(args);
+  const maxDuration = Number(args['max-duration'] ?? (longWindow ? 14400 : 10800));
   const kvPrefill = !Boolean(args['no-kv-prefill']) && !args.prompt;
   const promptTokens = Math.max(4000, Math.min(34000, Number(args['prompt-tokens'] ?? DEFAULT_PROMPT_TOKENS)));
   const maxTokens = Number(args['max-tokens'] ?? (kvPrefill ? 8 : 1024));
-  const turns = Math.max(1, Number(args.turns ?? (kvPrefill ? 20 : 15)));
+  const turns = Math.max(1, Number(args.turns ?? (longWindow ? 40 : (kvPrefill ? 20 : 15))));
   const maxContextChars = Math.max(16000, Number(args['max-context-chars'] ?? DEFAULT_MAX_CONTEXT_CHARS));
-  const maxAllowanceWaitSec = Math.max(60, Number(args['max-allowance-wait'] ?? 3600));
+  const maxAllowanceWaitSec = Math.max(60, Number(args['max-allowance-wait'] ?? (longWindow ? 10800 : 3600)));
   const allowSmallModels = Boolean(args['allow-small-models']);
   const via = args.via || 'offer';
   const skipProof = Boolean(args['skip-proof']);
@@ -8404,6 +8942,11 @@ async function cmdDaemon(args) {
   };
   process.on('SIGINT', () => onSignal('SIGINT'));
   process.on('SIGTERM', () => onSignal('SIGTERM'));
+  process.on('beforeExit', (code) => {
+    if (!stopping) {
+      console.log(`${C.bYellow('[DAEMON] Event loop drained unexpectedly; exiting with code')} ${code}.`);
+    }
+  });
 
   process.env.FLOP_RPC_TIMEOUT_MS = process.env.FLOP_RPC_TIMEOUT_MS || '90000';
   await ensureCryptoReady();
@@ -8528,6 +9071,8 @@ async function cmdDaemon(args) {
 
         const proxyMap = resolveWalletProxies(walletPaths, args);
         const sel = await selectActiveWallet(walletPaths, { includeSecondary: true });
+        const faucetHealth = await fetchFaucetHealth();
+        if (faucetHealth?.signingHeld && sel.limits) sel.limits.signingHeld = true;
         if (sel.allCapped) {
           if ((nowMs - lastIdleLogAt) > 300000) {
             lastIdleLogAt = nowMs;
@@ -8682,6 +9227,7 @@ async function cmdDaemon(args) {
               minTurns: turns > 1 ? Math.min(turns, 2) : 1,
               minOfferDurationBlocks: turns > 1 ? 1200 : 300,
               skipProof,
+              skipMiners,
             });
             lastDisc = { at: Date.now(), maxEscrow: Math.max(maxBatchEscrow, maxEscrow), disc: refreshedDisc };
           }
@@ -8858,6 +9404,7 @@ async function cmdDaemon(args) {
           'max-proxy-failovers': claimFailovers,
           'claim-parallel': claimParallel,
           quiet: false,
+          shouldStop: () => stopping,
         });
       } catch (err) {
         console.log(`${C.yellow('[DAEMON CLAIM ERR]')} ${String(err?.message || err).slice(0, 180)}`);
@@ -8919,6 +9466,7 @@ async function main() {
   if (cmd === 'spend') return await cmdSpend(args);
   if (cmd === 'claim') return await cmdClaim(args);
   if (cmd === 'reclaim') return await cmdReclaim(args);
+  if (cmd === 'skip') return await cmdSkip(args);
   if (cmd === 'proxy-check') return await cmdProxyCheck(args);
   if (cmd === 'proxy-refresh') return await cmdProxyRefresh(args);
   if (cmd === 'cycle') return await cmdCycle(args);
@@ -8949,7 +9497,9 @@ ${C.bold('Commands:')}
     ${C.cyan('--min-offers <N>')}         Min simultaneous offers on miner (default: 2)
     ${C.cyan('--min-reliability <pct>')}  Min all-time on-chain settled reliability % (default: 55)
     ${C.cyan('--min-live-winrate <pct>')} Min live recent-100-channel settlement rate % (default: 55; 0 to disable)
-    ${C.cyan('--max-duration <sec>')}     Channel max duration in seconds for force/auto open (default: 10800)
+    ${C.cyan('--max-duration <sec>')}     Channel max duration in seconds for force/auto open (default: 10800; 14400 with --long-window)
+    ${C.cyan('--long-window')}            Allow up to 40 turns / 7200-block (~3h) channels for higher voucher yield per open fee
+    ${C.cyan('--skip-miner <addr,...>')}  Never probe or pay the listed miner address(es) (persistent list: skip --add <addr>)
     ${C.cyan('--max-tokens <N>')}         Max completion tokens per turn (default: 1024)
     ${C.cyan('--skip-proof')}             Fallback to /health probe instead of /session/info-proof
     ${C.cyan('--serialize-starters')}     Limit fragile/starter wallets (<8 FLOP or 0 PAID) to 1 per parallel batch
@@ -8968,6 +9518,7 @@ ${C.bold('Commands:')}
     ${C.cyan('--max-attempts <N>')}       Max 503 retries per run (default: 45)
     ${C.cyan('--claim-parallel <N>')}     Concurrent wallets per claim sweep on distinct IPs (default: 3 in daemon, 1 standalone; max 4)
   ${C.bGreen('reclaim')} ${C.yellow('[--send]')}           Sweep expired open/pendingAck/settling channels across all wallets (DRY RUN without --send)
+  ${C.bGreen('skip')} ${C.cyan('[--add|--remove <addr>]')} Manage persistent miner skip list (never probed or paid; e.g. your own miner)
     ${C.cyan('--channel <0x...>')}        Reclaim a single channel ID
     ${C.cyan('--sponsor <keystore>')}     Force a specific wallet to pay gas for permissionless reclaims (auto-picked for stuck wallets)
     ${C.cyan('--no-sponsor')}             Disable permissionless sponsor-reclaim for stuck/gas-deadlocked wallets

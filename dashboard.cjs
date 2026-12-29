@@ -882,7 +882,9 @@ function renderAll() {
 
   document.getElementById('kpiFaucet24h').textContent = d.totals.total24hClaimed + ' / ' + d.totals.total24hCap + ' FLOP';
   const fq = h.faucet || {};
-  document.getElementById('kpiFaucetQueue').textContent = 'Faucet: ' + (fq.status || '?') + ' | Queue: ' + (fq.queueWaiting ?? '?') + '/' + (fq.queueCapacity ?? '?');
+  const queueState = fq.queueAccepting === false ? 'paused' : fq.queueAccepting === true ? 'accepting' : '?';
+  const fenceState = fq.signingHeld ? ' | signing HELD' + (fq.signingReason ? ' (' + fq.signingReason + ')' : '') : '';
+  document.getElementById('kpiFaucetQueue').textContent = 'Faucet: ' + (fq.status || '?') + ' | Queue: ' + (fq.queueWaiting ?? '?') + '/' + (fq.queueCapacity ?? '?') + ' (' + queueState + ')' + fenceState;
 
   const s24 = d.stats24h || {};
   document.getElementById('kpiSpends24h').textContent = s24.spendsPaid + ' PAID / ' + s24.spendsLocked + ' LOCKED';
