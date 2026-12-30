@@ -2231,6 +2231,12 @@ function pickSpareProxy({ address, proxyMap, allState, directExitIp = null, allo
   }
 
   const grantCount = (p) => getProxyIpGrants(allState, proxyBucketKey(p), nowMs).length;
+  const cfHitCutoff = nowMs - 6 * 3600 * 1000;
+  const cfHits = (p) => {
+    const arr = allState?._proxyCfHits?.[proxyBucketKey(p)];
+    return Array.isArray(arr) ? arr.filter((t) => Number(t) > cfHitCutoff).length : 0;
+  };
+  const isResProxy = (p) => /bringyour\.com/i.test(String(p || '')) ? 1 : 0;
   const isHealthy = (p) => {
     const k = proxyBucketKey(p);
     if (excludeKeys.has(k)) return false;
@@ -2238,15 +2244,19 @@ function pickSpareProxy({ address, proxyMap, allState, directExitIp = null, allo
     if (grantCount(p) >= ipGrantsPerDay) return false;
     return true;
   };
-  const sortByFewestGrants = (list) => list.slice().sort((a, b) => grantCount(a) - grantCount(b));
+  const sortByHealth = (list) => list.slice().sort((a, b) => (
+    (grantCount(a) - grantCount(b))
+    || (cfHits(a) - cfHits(b))
+    || (isResProxy(b) - isResProxy(a))
+  ));
 
-  // Tier 1a: unassigned private proxies from proxies.txt (fewest 24h grants first)
-  const unassignedPrivate = sortByFewestGrants(privatePool.filter((p) => !usedByOthers.has(proxyBucketKey(p)) && isHealthy(p)));
+  // Tier 1a: unassigned private proxies from proxies.txt (fewest grants, fewest CF 1015 hits, residential first)
+  const unassignedPrivate = sortByHealth(privatePool.filter((p) => !usedByOthers.has(proxyBucketKey(p)) && isHealthy(p)));
   if (unassignedPrivate.length) return unassignedPrivate[0];
   if (preferUnusedPrivateOnly) return null;
 
   // Tier 1b: any other healthy private proxy (e.g. owned by a capped/idle wallet) so all private IP slots are fully utilized
-  const sharedPrivate = sortByFewestGrants(privatePool.filter((p) => isHealthy(p)));
+  const sharedPrivate = sortByHealth(privatePool.filter((p) => isHealthy(p)));
   if (sharedPrivate.length) return sharedPrivate[0];
 
   // Tier 1c: machine's direct egress IP (3/day clean slots that otherwise sit unused when private proxies cool/cap)
@@ -2260,11 +2270,11 @@ function pickSpareProxy({ address, proxyMap, allState, directExitIp = null, allo
   }
 
   // Tier 2a: unassigned verified free proxies from proxifly + proxyscrape cache
-  const unassignedFree = sortByFewestGrants(freePool.filter((p) => !usedByOthers.has(proxyBucketKey(p)) && isHealthy(p)));
+  const unassignedFree = sortByHealth(freePool.filter((p) => !usedByOthers.has(proxyBucketKey(p)) && isHealthy(p)));
   if (unassignedFree.length) return unassignedFree[0];
 
   // Tier 2b: any healthy verified free proxy
-  const anyFree = sortByFewestGrants(freePool.filter((p) => isHealthy(p)));
+  const anyFree = sortByHealth(freePool.filter((p) => isHealthy(p)));
   if (anyFree.length) return anyFree[0];
 
   return null;
@@ -6963,9 +6973,66 @@ async function cmdSpend(args) {
   }
 }
 
-const DEAD_RECEIPT_MS = 5 * 60 * 1000;
-const DEAD_RECEIPT_READS = 5;
-const PENDING_RECEIPT_EXPIRE_MS = 30 * 60 * 1000;
+// Faucet queue TTL is ~120s (#4585 comment 8216223835): waiting claims expire at ~120s and flip /status to bare 502.
+// Declare eviction quickly once a receipt is past 125s and returns 2 consecutive bare-502s (including direct check),
+// while preserving the same nonce for immediate re-entry on the next gate opening.
+const DEAD_RECEIPT_MS = 25 * 1000;
+const DEAD_RECEIPT_READS = 2;
+const DEAD_RECEIPT_MIN_AGE_MS = 125 * 1000;
+const PENDING_RECEIPT_EXPIRE_MS = 15 * 60 * 1000;
+// Minimum faucet grant is >=2 FLOP near cap (5 FLOP starter, 10+ FLOP refill); >1.9 avoids false-positives from channel reclaims
+const MIN_FAUCET_CREDIT_DELTA_FLOP = 1.9;
+const GATE_SYNC_MAX_WAIT_MS = 95 * 1000;
+const GATE_SYNC_POLL_MS = 3000;
+const GATE_SATURATED_WAITING = 1600;
+
+function recordProxyCfHit(allState, proxyKey, nowMs = Date.now()) {
+  if (!allState || !proxyKey) return;
+  allState._proxyCfHits = allState._proxyCfHits || {};
+  const cutoff = nowMs - 6 * 3600 * 1000;
+  const prev = Array.isArray(allState._proxyCfHits[proxyKey])
+    ? allState._proxyCfHits[proxyKey].filter((t) => Number(t) > cutoff)
+    : [];
+  prev.push(nowMs);
+  allState._proxyCfHits[proxyKey] = prev.slice(-30);
+}
+
+async function waitForFaucetGateOpen({ initialLimits = null, initialHealth = null, maxWaitMs = GATE_SYNC_MAX_WAIT_MS, pollMs = GATE_SYNC_POLL_MS, shouldStop = null, quiet = false } = {}) {
+  const stopRequested = () => Boolean(typeof shouldStop === 'function' && shouldStop());
+  const isClosed = (lim, h) => Boolean(lim?.signingHeld || h?.signingHeld || lim?.faucet?.agent?.queue?.accepting === false);
+  let limits = initialLimits;
+  let faucetHealth = initialHealth;
+  if (!isClosed(limits, faucetHealth)) {
+    return { opened: true, transitionedFromClosed: false, gateOpenedAt: null, limits, faucetHealth };
+  }
+  const startMs = Date.now();
+  const deadline = startMs + maxWaitMs;
+  const q0 = limits?.faucet?.agent?.queue;
+  const fence0 = formatFaucetFenceSummary(faucetHealth) || (q0?.accepting === false ? 'queue paused' : 'signer held');
+  if (!quiet) {
+    console.log(`${C.bCyan('[GATE SYNC]')} Faucet closed (${fence0}, waiting=${q0?.waiting ?? '?'}/${q0?.capacity ?? '?'}); watching /health+/limits every ${Math.round(pollMs / 1000)}s for gate open (up to ${Math.round(maxWaitMs / 1000)}s)...`);
+  }
+  while (Date.now() < deadline && !stopRequested()) {
+    await sleepInterruptible(pollMs, shouldStop);
+    if (stopRequested()) break;
+    const [lim, h] = await Promise.all([
+      fetchJson(`${FAUCET_BASE}/limits`, { timeoutMs: 8000, retries: 1 }).catch(() => null),
+      fetchFaucetHealth(),
+    ]);
+    if (lim) limits = lim;
+    if (h) faucetHealth = h;
+    if (faucetHealth?.signingHeld && limits) limits.signingHeld = true;
+    if (!isClosed(limits, faucetHealth)) {
+      const q = limits?.faucet?.agent?.queue;
+      const waitedSec = Math.round((Date.now() - startMs) / 1000);
+      if (!quiet) {
+        console.log(`${C.bGreen('[GATE OPEN]')} Faucet gate opened after ${waitedSec}s (waiting=${q?.waiting ?? '?'}/${q?.capacity ?? '?'}, accepting=${q?.accepting}); firing synchronized claims!`);
+      }
+      return { opened: true, transitionedFromClosed: true, gateOpenedAt: Date.now(), limits, faucetHealth };
+    }
+  }
+  return { opened: false, transitionedFromClosed: false, gateOpenedAt: null, limits, faucetHealth };
+}
 
 function updateBare502Count(prev, httpStatus, data, nowMs = Date.now()) {
   const hasStructuredReason = Boolean(data && (typeof data.reason === 'string' || /transfer_failed|failed|rejected/i.test(String(data.status || ''))));
@@ -6977,11 +7044,15 @@ function updateBare502Count(prev, httpStatus, data, nowMs = Date.now()) {
   return prev || null;
 }
 
-function deadReceiptWaitedMin(bare502, nowMs = Date.now(), { ms = DEAD_RECEIPT_MS, reads = DEAD_RECEIPT_READS } = {}) {
+function deadReceiptWaitedSec(bare502, nowMs = Date.now(), { ms = DEAD_RECEIPT_MS, reads = DEAD_RECEIPT_READS, receiptAt = null } = {}) {
   if (!bare502 || typeof bare502 !== 'object') return null;
   if (!Number.isFinite(bare502.since) || !Number.isSafeInteger(bare502.reads) || bare502.reads < reads) return null;
   const waited = nowMs - bare502.since;
-  return waited >= ms ? Math.max(1, Math.round(waited / 60000)) : null;
+  const receiptAge = Number.isFinite(receiptAt) && receiptAt > 0 ? (nowMs - receiptAt) : null;
+  if (receiptAge !== null && receiptAge >= DEAD_RECEIPT_MIN_AGE_MS && waited >= 10000) {
+    return Math.max(1, Math.round(waited / 1000));
+  }
+  return waited >= ms ? Math.max(1, Math.round(waited / 1000)) : null;
 }
 
 async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxyUrl = null, opts = {}) {
@@ -6992,6 +7063,7 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
   const stopRequested = () => Boolean(shouldStop && shouldStop());
   const roundRobin = Boolean(opts.roundRobin);
   const onBare502Update = typeof opts.onBare502Update === 'function' ? opts.onBare502Update : null;
+  const receiptAt = Number(opts.receiptAt || 0) || null;
   let bare502 = opts.bare502State && typeof opts.bare502State === 'object' ? { ...opts.bare502State } : null;
   const deadline = Date.now() + maxPollMs;
   // If we already observed bare 502s on this receipt, query direct first so we don't waste proxy budget
@@ -7004,7 +7076,7 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
     const cur = await fetchReaderJson(`/api/accounts/${address}`, { timeoutMs: 10000, maxAttempts: 3 }).catch(() => null);
     if (!cur) return null;
     const bal = parsePlanckToFlop(cur.balance);
-    return (bal !== null && bal > startBal + 0.5) ? bal : null;
+    return (bal !== null && bal > startBal + MIN_FAUCET_CREDIT_DELTA_FLOP) ? bal : null;
   };
 
   for (let i = 0; i < maxPolls && Date.now() < deadline; i++) {
@@ -7051,15 +7123,20 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
           onBare502Update?.(null);
           return { outcome: 'granted', txHash: null, endBal: creditedBal };
         }
-        const waitedMin = deadReceiptWaitedMin(bare502, Date.now());
-        if (waitedMin !== null) {
-          return { outcome: 'dead_502', reason: `bare_502_dropped_${waitedMin}m_${bare502.reads}reads`, waitedMin, reads: bare502.reads, bare502 };
+        const waitedSec = deadReceiptWaitedSec(bare502, Date.now(), { receiptAt });
+        if (waitedSec !== null) {
+          return { outcome: 'dead_502', reason: `bare_502_expired_${waitedSec}s_${bare502.reads}reads`, waitedSec, reads: bare502.reads, bare502 };
         }
         if (activeProxy && bare502ThisCall === 1) {
-          if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} bare HTTP 502 (count=${bare502?.reads || 1}/${DEAD_RECEIPT_READS}); confirming via direct...`);
+          if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} bare HTTP 502 (count=${bare502?.reads || 1}/${DEAD_RECEIPT_READS}); confirming via direct in 12s...`);
           activeProxy = null;
           fetchFn = createProxyFetch(null);
-          await sleepInterruptible(3000, shouldStop);
+          await sleepInterruptible(12000, shouldStop);
+          continue;
+        }
+        if (bare502ThisCall === 1 && !activeProxy) {
+          if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} bare HTTP 502 (count=${bare502?.reads || 1}/${DEAD_RECEIPT_READS}); confirming again in 12s...`);
+          await sleepInterruptible(12000, shouldStop);
           continue;
         }
         if (opts.reconcileOnly || roundRobin) {
@@ -7067,8 +7144,8 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
           if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} bare HTTP 502 (reads=${bare502?.reads || 1}/${DEAD_RECEIPT_READS}, ${elapsedSec}s/${Math.round(DEAD_RECEIPT_MS / 1000)}s); deferring to next check.`);
           return { outcome: 'pending', bare502, httpStatus: 502 };
         }
-        // Standalone claim mode: stay in loop polling every 60s until 5m & 5 reads confirm dead receipt
-        const waitMs = Math.min(60000, Math.max(5000, deadline - Date.now()));
+        // Standalone claim mode: re-check in 15s until confirmed expired
+        const waitMs = Math.min(15000, Math.max(5000, deadline - Date.now()));
         if (!quiet) console.log(`  ${walletTag}${C.yellow(`[receipt poll ${i + 1}/${maxPolls}]`)} bare HTTP 502 (reads=${bare502?.reads || 1}/${DEAD_RECEIPT_READS}); re-checking in ${Math.round(waitMs / 1000)}s...`);
         await sleepInterruptible(waitMs, shouldStop);
         continue;
@@ -7097,7 +7174,7 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
       }
 
       const retryHdr = Number(resp.headers.get('retry-after'));
-      const waitSec = Number.isFinite(retryHdr) && retryHdr > 0 ? Math.min(retryHdr, 30) : 12;
+      const waitSec = Number.isFinite(retryHdr) && retryHdr > 0 ? Math.min(retryHdr, 20) : 12;
 
       if (data.success === true || /included|finalized/i.test(status)) {
         const txHash = data.txHash || data.tx_hash || null;
@@ -7106,7 +7183,7 @@ async function pollClaimReceipt(receipt, address, startBal, quiet = false, proxy
         for (let k = 0; k < 6; k++) {
           const cur = await fetchReaderJson(`/api/accounts/${address}`, { timeoutMs: 10000, maxAttempts: 4 }).catch(() => null);
           if (cur) curBal = parsePlanckToFlop(cur.balance) || curBal;
-          if (curBal > startBal + 0.5) {
+          if (curBal > startBal + MIN_FAUCET_CREDIT_DELTA_FLOP) {
             onBare502Update?.(null);
             return { outcome: 'granted', txHash, endBal: curBal };
           }
@@ -7180,7 +7257,7 @@ async function cmdClaim(args) {
     const allState = readJsonSafe(CLAIM_STATE_FILE, {});
     const nowMs = Date.now();
     const needsDirectIp = allowDirect || walletPaths.some((kp) => !proxyMap.get(loadWalletAddress(kp)));
-    const [limits, faucetHealth, directExitIp] = await Promise.all([
+    let [limits, faucetHealth, directExitIp] = await Promise.all([
       fetchJson(`${FAUCET_BASE}/limits`, { timeoutMs: 10000, retries: 2 }).catch(() => null),
       fetchFaucetHealth(),
       needsDirectIp ? detectDirectExitIp().catch(() => null) : Promise.resolve(null),
@@ -7334,6 +7411,7 @@ async function cmdClaim(args) {
           roundRobin,
           label,
           shouldStop,
+          receiptAt: st.pendingReceiptAt || null,
           bare502State: st.pendingReceiptBare502 || null,
           onBare502Update: persistBare502,
         });
@@ -7353,16 +7431,15 @@ async function cmdClaim(args) {
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
           if (reconcileOnly) return { ok: false, receiptCleared: true, staleFinalized: true, wallet: label, address };
         } else if (pollRes.outcome === 'dead_502') {
-          console.log(`[${fmtWallet(label)}] ${C.bYellow(`[DEAD RECEIPT DROPPED] /status returned bare HTTP 502 (${pollRes.reads} reads over ${pollRes.waitedMin}m) with no credit`)} -> dropping stale receipt, recording late-credit watch & rotating nonce!`);
+          console.log(`[${fmtWallet(label)}] ${C.bYellow(`[QUEUE EXPIRED 502] /status returned bare HTTP 502 (${pollRes.reads} reads over ${pollRes.waitedSec}s) with no credit`)} -> clearing expired receipt & preserving same nonce ${C.cyan(nonce)} for next gate!`);
           droppedClaim = true;
-          nonce = nextSafeClaimNonce(nonce);
           allState[address] = { ...allState[address], pendingNonce: nonce, droppedReceiptAt: Date.now() };
           delete allState[address].pendingReceipt;
           delete allState[address].pendingReceiptAt;
           delete allState[address].pendingReceiptCheckedAt;
           delete allState[address].pendingReceiptBare502;
           writeJsonAtomic(CLAIM_STATE_FILE, allState);
-          appendHistory({ action: 'claim', status: 'dropped_dead_502', wallet: label, address, nonce, reads: pollRes.reads, waitedMin: pollRes.waitedMin });
+          appendHistory({ action: 'claim', status: 'dropped_dead_502', wallet: label, address, nonce, reads: pollRes.reads, waitedSec: pollRes.waitedSec, sameNonce: true });
           if (reconcileOnly) return { ok: false, receiptCleared: true, dead502: true, wallet: label, address };
         } else if (pollRes.outcome === 'failed') {
           console.log(`[${fmtWallet(label)}] ${C.red(`Saved receipt failed (${pollRes.reason})`)}; clearing receipt and rotating nonce.`);
@@ -7387,9 +7464,8 @@ async function cmdClaim(args) {
           const receiptAgeMs = receiptTsMs > 0 ? (Date.now() - receiptTsMs) : Infinity;
           if ((pollRes.rateLimited || pollRes.httpStatus === 502) && receiptAgeMs >= PENDING_RECEIPT_EXPIRE_MS) {
             const ageMin = Number.isFinite(receiptAgeMs) ? `${(receiptAgeMs / 60000).toFixed(0)}m` : 'unknown';
-            console.log(`[${fmtWallet(label)}] ${C.yellow(`[STALE RECEIPT EXPIRED] /status returned HTTP ${pollRes.httpStatus || '502/429'} and receipt is ${ageMin} old with no balance credit`)} -> clearing stuck receipt & rotating nonce.`);
+            console.log(`[${fmtWallet(label)}] ${C.yellow(`[STALE RECEIPT EXPIRED] /status returned HTTP ${pollRes.httpStatus || '502/429'} and receipt is ${ageMin} old with no balance credit`)} -> clearing stuck receipt & preserving same nonce ${C.cyan(nonce)}.`);
             droppedClaim = true;
-            nonce = nextSafeClaimNonce(nonce);
             allState[address] = { ...allState[address], pendingNonce: nonce, droppedReceiptAt: Date.now() };
             delete allState[address].pendingReceipt;
             delete allState[address].pendingReceiptAt;
@@ -7433,6 +7509,7 @@ async function cmdClaim(args) {
       const MAX_PROXY_FAILOVERS = maxProxyFailovers;
       let transient429Count = 0;
       let consecutiveNetErrors = 0;
+      let consecutivePost502 = 0;
       const walletStartMs = Date.now();
 
       const tryProxyFailover = async (causeLabel, cooldownSec) => {
@@ -7513,7 +7590,7 @@ async function cmdClaim(args) {
         try {
           const cur = await fetchReaderJson(`/api/accounts/${address}`, { timeoutMs: 10000, maxAttempts: 4 });
           const curBal = parsePlanckToFlop(cur.balance) || 0;
-          if (curBal > startBal + 0.5) {
+          if (curBal > startBal + MIN_FAUCET_CREDIT_DELTA_FLOP) {
             return recordGrant(curBal);
           }
         } catch {}
@@ -7547,7 +7624,8 @@ async function cmdClaim(args) {
 
         // Detect Cloudflare 1015 / WAF HTML pages before JSON parsing (per-proxy cooldown + spare proxy failover!)
         if (/error[- ]?(?:code[: ]*)?1015|rate limited/i.test(bodyText) && !contentType.includes('json')) {
-          const waitSec = 600;
+          const waitSec = 1200;
+          recordProxyCfHit(allState, activeProxyKey, Date.now());
           if (await tryProxyFailover('cf_1015', waitSec)) {
             attempt = Math.max(0, attempt - 1);
             await sleepInterruptible(2000, shouldStop);
@@ -7585,8 +7663,10 @@ async function cmdClaim(args) {
           }
 
           if (receipt) {
+            consecutivePost502 = 0;
+            const acceptedAt = Date.now();
             allState[address].pendingReceipt = receipt;
-            allState[address].pendingReceiptAt = Date.now();
+            allState[address].pendingReceiptAt = acceptedAt;
             delete allState[address].pendingReceiptBare502;
             writeJsonAtomic(CLAIM_STATE_FILE, allState);
             console.log(`${C.bGreen('CLAIM ACCEPTED')} [${fmtWallet(label)}] (${fmtHttpStatus(status)}, receipt=${C.cyan(receipt.slice(0, 18))}, proxy=${activeProxyDisp})! Polling /status...`);
@@ -7594,6 +7674,7 @@ async function cmdClaim(args) {
               roundRobin,
               label,
               shouldStop,
+              receiptAt: acceptedAt,
               onBare502Update: persistBare502,
             });
             if (pollRes.interrupted) {
@@ -7615,10 +7696,8 @@ async function cmdClaim(args) {
               continue;
             }
             if (pollRes.outcome === 'dead_502') {
-              console.log(`[${fmtWallet(label)}] ${C.bYellow(`[DEAD RECEIPT DROPPED] /status returned bare HTTP 502 (${pollRes.reads} reads over ${pollRes.waitedMin}m)`)} -> rotating nonce and retrying immediately...`);
+              console.log(`[${fmtWallet(label)}] ${C.bYellow(`[QUEUE EXPIRED 502] /status returned bare HTTP 502 (${pollRes.reads} reads over ${pollRes.waitedSec}s)`)} -> clearing expired receipt & keeping same nonce ${C.cyan(nonce)} for next gate!`);
               droppedClaim = true;
-              nonce = nextSafeClaimNonce(nonce);
-              payload = buildPayload(nonce);
               allState[address].pendingNonce = nonce;
               allState[address].droppedReceiptAt = Date.now();
               delete allState[address].pendingReceipt;
@@ -7626,9 +7705,9 @@ async function cmdClaim(args) {
               delete allState[address].pendingReceiptCheckedAt;
               delete allState[address].pendingReceiptBare502;
               writeJsonAtomic(CLAIM_STATE_FILE, allState);
-              appendHistory({ action: 'claim', status: 'dropped_dead_502', wallet: label, address, nonce, reads: pollRes.reads, waitedMin: pollRes.waitedMin });
-              await sleepInterruptible(10000, shouldStop);
-              continue;
+              appendHistory({ action: 'claim', status: 'dropped_dead_502', wallet: label, address, nonce, reads: pollRes.reads, waitedSec: pollRes.waitedSec, sameNonce: true });
+              // Yield so next pass aligns with the gate opening instead of firing into a closed/saturated tail
+              return { ok: false, blocked: 'queue_expired_502', wallet: label, address, proxy: activeProxyDisp, nonce };
             }
             if (pollRes.outcome === 'failed') {
               console.log(`[${fmtWallet(label)}] ${C.red(`Receipt reported ${pollRes.reason}`)}; rotating nonce and retrying...`);
@@ -7656,7 +7735,7 @@ async function cmdClaim(args) {
             try {
               const cur = await fetchReaderJson(`/api/accounts/${address}`, { timeoutMs: 10000, maxAttempts: 4 });
               const curBal = parsePlanckToFlop(cur.balance) || 0;
-              if (curBal > startBal + 0.5) {
+              if (curBal > startBal + MIN_FAUCET_CREDIT_DELTA_FLOP) {
                 return recordGrant(curBal);
               }
             } catch {}
@@ -7739,7 +7818,7 @@ async function cmdClaim(args) {
             for (let ck = 0; ck < maxChecks; ck++) {
               const cur = await fetchReaderJson(`/api/accounts/${address}`, { timeoutMs: 10000, maxAttempts: 3 }).catch(() => null);
               const curBal = cur ? (parsePlanckToFlop(cur.balance) || startBal) : startBal;
-              if (curBal > startBal + 0.5) {
+              if (curBal > startBal + MIN_FAUCET_CREDIT_DELTA_FLOP) {
                 return recordGrant(curBal, null, droppedClaim ? 'late_dropped_grant' : 'detected_on_spend_missing');
               }
               if (ck + 1 < maxChecks) await sleepInterruptible(5000, shouldStop);
@@ -7770,12 +7849,10 @@ async function cmdClaim(args) {
 
         if (reason === 'signing_held') {
           const liveHealth = await fetchFaucetHealth();
-          const waitSec = ra && Number.isFinite(ra) && ra > 0 ? ra : 60;
-          allState._globalCooldownUntil = Math.max(allState._globalCooldownUntil || 0, Date.now() + waitSec * 1000);
-          writeJsonAtomic(CLAIM_STATE_FILE, allState);
+          const waitSec = ra && Number.isFinite(ra) && ra > 0 ? ra : 30;
           appendHistory({ action: 'claim', status: 'signing_held', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec });
           const fence = formatFaucetFenceSummary(liveHealth) || 'faucet signer is fenced/held';
-          console.log(`${C.bRed('STOPPING on HTTP 503 (signing_held)')} (${fence}): preserving nonce ${C.cyan(nonce)} and pausing claims for ${waitSec}s.`);
+          console.log(`${C.bYellow('PAUSING on HTTP 503 (signing_held)')} (${fence}): preserving nonce ${C.cyan(nonce)} and syncing to next gate open.`);
           return { ok: false, blocked: 'signing_held', wallet: label, address, nonce, waitSec, faucetHealth: liveHealth };
         }
 
@@ -7784,14 +7861,27 @@ async function cmdClaim(args) {
           // in-flight worker stops instead of burning its proxy budget through a fence.
           const liveHealth = await fetchFaucetHealth();
           if (liveHealth?.signingHeld) {
-            const waitSec = ra && Number.isFinite(ra) && ra > 0 ? Math.max(ra, 60) : 60;
-            allState._globalCooldownUntil = Math.max(allState._globalCooldownUntil || 0, Date.now() + waitSec * 1000);
-            writeJsonAtomic(CLAIM_STATE_FILE, allState);
+            const waitSec = ra && Number.isFinite(ra) && ra > 0 ? ra : 30;
             const fence = formatFaucetFenceSummary(liveHealth) || 'signer fenced/held';
             appendHistory({ action: 'claim', status: 'signing_held', wallet: label, address, proxy: activeProxyDisp, nonce, waitSec, source: 'health' });
-            console.log(`${C.bRed('STOPPING on faucet fence')} (${fence}): preserving nonce ${C.cyan(nonce)} and pausing claims for ${waitSec}s.`);
+            console.log(`${C.bYellow('PAUSING on faucet fence')} (${fence}): preserving nonce ${C.cyan(nonce)} and syncing to next gate open.`);
             return { ok: false, blocked: 'signing_held', wallet: label, address, nonce, waitSec, faucetHealth: liveHealth };
           }
+        }
+
+        // Track Layer C (repeated POST-path HTTP 502s): rotate nonce only after >=3 consecutive POST 502s
+        if (status === 502) {
+          consecutivePost502++;
+          if (consecutivePost502 >= 3) {
+            nonce = nextSafeClaimNonce(nonce);
+            payload = buildPayload(nonce);
+            allState[address].pendingNonce = nonce;
+            writeJsonAtomic(CLAIM_STATE_FILE, allState);
+            consecutivePost502 = 0;
+            console.log(`[${fmtWallet(label)}] ${C.yellow('3 consecutive POST HTTP 502s (Layer C)')} -> rotated to fresh nonce ${C.cyan(nonce)}.`);
+          }
+        } else {
+          consecutivePost502 = 0;
         }
 
         // 503 faucet_busy / 5xx -> retry with SAME nonce + jitter 0.5-2.0s
@@ -7877,9 +7967,9 @@ async function cmdClaim(args) {
         if (send) writeJsonAtomic(CLAIM_STATE_FILE, allState);
         continue;
       }
-      // During rapid daemon claim passes, poll pendingReceipt every 60s so dead 502 receipts are dropped in ~5m (not 30m)
+      // During rapid daemon claim passes, poll pendingReceipt every 25s (15s once bare-502 seen) so 120s-expired receipts clear quickly
       const lastCheckedMs = Number(st.pendingReceiptCheckedAt || 0);
-      const reconcileMinIntervalMs = st.pendingReceiptBare502 ? 55000 : 90000;
+      const reconcileMinIntervalMs = st.pendingReceiptBare502 ? 15000 : 25000;
       if (roundRobin && lastCheckedMs > 0 && (Date.now() - lastCheckedMs) < reconcileMinIntervalMs) {
         continue;
       }
@@ -7916,21 +8006,38 @@ async function cmdClaim(args) {
       return { ok: false, blocked: 'rate_limited', msg };
     }
 
-    // 2b. If faucet /limits or /health reports the signer is fenced/held or the agent queue is
-    // closed (accepting=false while draining), skip fresh POST bursts so we don't burn proxies.
+    // 2b. Gate-synchronized claim scheduling (#4585 comment 8216223835):
+    // When signer is fenced/held or queue is paused, actively poll /health+/limits every 3s so we fire
+    // right as the gate opens instead of sleeping past the opening window.
+    let gateSync = { opened: true, transitionedFromClosed: false, gateOpenedAt: null, limits, faucetHealth };
+    if (send && !args['force-post']) {
+      gateSync = await waitForFaucetGateOpen({
+        initialLimits: limits,
+        initialHealth: faucetHealth,
+        maxWaitMs: GATE_SYNC_MAX_WAIT_MS,
+        pollMs: GATE_SYNC_POLL_MS,
+        shouldStop,
+        quiet,
+      });
+      if (gateSync.limits) limits = gateSync.limits;
+      if (gateSync.faucetHealth) faucetHealth = gateSync.faucetHealth;
+      if (!gateSync.opened) {
+        const q = limits?.faucet?.agent?.queue;
+        const fence = formatFaucetFenceSummary(faucetHealth) || (q?.accepting === false ? `queue paused (${q?.waiting ?? '?'}/${q?.capacity ?? '?'})` : 'signer fenced/held');
+        const msg = `Faucet gate remained closed (${fence}) after ${Math.round(GATE_SYNC_MAX_WAIT_MS / 1000)}s; yielding pass so proxies stay fresh.`;
+        if (!quiet) console.log(fmtNoticeMsg(msg));
+        return { ok: false, blocked: faucetHealth?.signingHeld ? 'signing_held' : 'queue_paused', faucetHealth, queue: q, msg };
+      }
+      // If we entered mid-cycle when the queue is already heavily saturated (>1600 waiting),
+      // skip burning proxies on low-probability late-cycle slots in daemon mode and wait for next gate.
+      const curQ = limits?.faucet?.agent?.queue;
+      if (roundRobin && !gateSync.transitionedFromClosed && curQ && Number(curQ.waiting) >= GATE_SATURATED_WAITING) {
+        const msg = `Faucet queue saturated mid-cycle (waiting=${curQ.waiting}/${curQ.capacity} >= ${GATE_SATURATED_WAITING}); holding proxies for next gate open.`;
+        if (!quiet) console.log(fmtNoticeMsg(msg));
+        return { ok: false, blocked: 'queue_saturated', queue: curQ, msg };
+      }
+    }
     const queueInfo = limits?.faucet?.agent?.queue;
-    const faucetSigningHeld = Boolean(limits?.signingHeld || faucetHealth?.signingHeld);
-    if (send && !args['force-post'] && faucetSigningHeld) {
-      const fence = formatFaucetFenceSummary(faucetHealth) || 'signer fenced/held';
-      const msg = `Faucet signing is held (${fence}); skipping new claim POSTs this pass so proxies stay fresh.`;
-      if (!quiet) console.log(fmtNoticeMsg(msg));
-      return { ok: false, blocked: 'signing_held', faucetHealth, msg };
-    }
-    if (send && !args['force-post'] && queueInfo && queueInfo.accepting === false) {
-      const msg = `Faucet queue currently paused (accepting=false, waiting=${queueInfo.waiting ?? '?'}/${queueInfo.capacity ?? '?'}); skipping new claim POSTs this pass so proxies stay fresh.`;
-      if (!quiet) console.log(fmtNoticeMsg(msg));
-      return { ok: false, blocked: 'queue_paused', queue: queueInfo, msg };
-    }
 
     // 3. Build check order: primary first, then secondary wallets in round-robin order starting from rotation.activeAddress.
     // When --round-robin is enabled (daemon mode), rotate the starting offset across ALL wallets on every pass so
@@ -7956,7 +8063,15 @@ async function cmdClaim(args) {
     }
 
     const claimWorker = async (workerId) => {
-      if (workerId > 0) await sleepInterruptible(workerId * 1500, shouldStop);
+      if (workerId > 0) {
+        // When synchronized to a fresh gate open with existing queue waiting > 250, stagger workers across
+        // the 0s / +14s / +26s sweet spot (120s TTL vs ~145s median cycle from #4585 comment 8216223835).
+        const qWait = Number(queueInfo?.waiting ?? 0);
+        const staggerMs = (gateSync.transitionedFromClosed && qWait > 250)
+          ? (workerId === 1 ? 14000 : workerId === 2 ? 26000 : workerId * 12000)
+          : (workerId * 1500);
+        await sleepInterruptible(staggerMs, shouldStop);
+      }
       while (!stopSweep) {
         if (stopRequested()) break;
         if (send && claimedResults.length > 0 && (Date.now() - runStartMs) > MAX_SWEEP_MS) {
@@ -9392,9 +9507,11 @@ async function cmdDaemon(args) {
   const claimLoop = async () => {
     // Stagger 5s so initial faucet-help report prints first
     await claimWake.wait(5000);
+    let lastClaimHelpRefreshAt = 0;
     while (!stopping) {
+      let claimRes = null;
       try {
-        await cmdClaim({
+        claimRes = await cmdClaim({
           ...args,
           send: true,
           smart: true,
@@ -9410,8 +9527,17 @@ async function cmdDaemon(args) {
         console.log(`${C.yellow('[DAEMON CLAIM ERR]')} ${String(err?.message || err).slice(0, 180)}`);
       }
       if (!stopping) {
-        await refreshHelpAndAlert('daemon-claim');
-        await claimWake.wait(claimIntervalMs);
+        const fastSyncBlocks = new Set(['signing_held', 'queue_paused', 'queue_expired_502']);
+        const blockedCode = claimRes?.blocked || (Array.isArray(claimRes?.results) && claimRes.results.some((r) => fastSyncBlocks.has(r?.blocked)) ? 'signing_held' : null);
+        const now = Date.now();
+        if (claimRes?.ok || (now - lastClaimHelpRefreshAt) >= 90000) {
+          lastClaimHelpRefreshAt = now;
+          await refreshHelpAndAlert('daemon-claim');
+        }
+        const nextWaitMs = fastSyncBlocks.has(blockedCode)
+          ? 2000
+          : (blockedCode === 'queue_saturated' ? 10000 : claimIntervalMs);
+        await claimWake.wait(nextWaitMs);
       }
     }
   };
